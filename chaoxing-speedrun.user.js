@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通 · DeepSeek 学习助手
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.6.8
+// @version      1.6.9
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -83,6 +83,19 @@
       #confirm-key-reset { color: #ab2b25; border-color: #d9a5a2; }
       .log-actions { display: flex; justify-content: flex-end; margin-bottom: 4px; }
       .actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+      .edge-settings { margin-top: 10px; padding: 8px 9px; border: 1px solid #dce7f3;
+        border-radius: 6px; background: #f6f9fd; font-size: 12px; }
+      .edge-settings p { margin: 0; }
+      .edge-settings p + p { margin-top: 3px; }
+      .edge-link { color: #155bb0; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
+      .edge-link:hover { color: #0c4489; }
+      .edge-link:focus-visible { outline: 2px solid #4693fa; outline-offset: 2px; border-radius: 2px; }
+      .edge-site { display: inline-flex; align-items: center; gap: 8px; max-width: 100%;
+        margin-top: 5px; padding: 2px 3px 2px 7px; border: 1px solid #dce7f3; border-radius: 5px; background: #fff; }
+      .edge-site code { min-width: 0; overflow-wrap: anywhere; }
+      .edge-site button { padding: 1px 6px; border: 0; background: #eaf2fc; color: #155bb0; white-space: nowrap; }
+      .edge-site button:hover { background: #dceafe; }
+      #copy-performance { display: block; margin-top: 5px; padding: 0; border: 0; background: transparent; }
       button[type="submit"] { background: #196ad3; color: white; border-color: #196ad3; }
       button:disabled { opacity: .6; cursor: wait; }
       p, output { margin: 5px 0 0; color: #526177; overflow-wrap: anywhere; }
@@ -130,7 +143,7 @@
                 <option value="">跟随播放器</option><option value="0.5">0.5×</option><option value="0.75">0.75×</option>
                 <option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option>
                 <option value="1.75">1.75×</option><option value="2">2×</option>
-                <option value="4">4×</option><option value="8">8×（试验）</option><option value="16">16×（试验）</option>
+                <option value="4">4×（试验）</option><option value="8">8×（试验）</option><option value="16">16×（试验）</option>
               </select>
             </label>
             <output id="rate-status" aria-live="polite"></output>
@@ -138,13 +151,15 @@
             <label class="setting-row" for="mute-video">静音播放
               <input id="mute-video" type="checkbox">
             </label>
-            <p>在 Edge 的「系统和性能 → 性能」找到「使这些站点保持活动状态」，点「添加站点」，粘贴 <code>${CHAOXING_SITE_PATTERN}</code>，再点「添加」。这条规则覆盖学习通的子域名。</p>
-            <div class="actions">
-              <button id="open-performance" type="button">打开 Edge 性能设置</button>
-              <button id="copy-performance" type="button">复制设置地址</button>
-              <button id="copy-chaoxing-site" type="button">复制学习通站点</button>
-            </div>
-            <output id="performance-status" aria-live="polite"></output>
+            <aside class="edge-settings" aria-label="Edge 保持站点活动">
+              <p>找到「使这些站点保持活动状态」 <a id="open-performance" class="edge-link" href="${EDGE_PERFORMANCE_URL}">Edge 设置</a></p>
+              <p>点「添加站点」，粘贴下方规则，再点「添加」。</p>
+              <div class="edge-site">
+                <code>${CHAOXING_SITE_PATTERN}</code><button id="copy-chaoxing-site" type="button" aria-label="复制学习通站点">复制</button>
+              </div>
+              <button id="copy-performance" class="edge-link" type="button" hidden>复制设置地址</button>
+              <output id="performance-status" aria-live="polite"></output>
+            </aside>
           </div>
           <div id="key-reset-confirmation" role="group" aria-labelledby="key-reset-title" hidden>
             <strong id="key-reset-title">重置 DeepSeek API Key？</strong>
@@ -857,12 +872,18 @@
   });
 
   const performanceStatus = panel.querySelector('#performance-status');
-  panel.querySelector('#open-performance').addEventListener('click', () => {
-    performanceStatus.textContent = '若没有打开新标签页，请复制设置地址到 Edge 地址栏。';
+  const copyPerformance = panel.querySelector('#copy-performance');
+  panel.querySelector('#open-performance').addEventListener('click', (event) => {
+    event.preventDefault();
+    copyPerformance.hidden = false;
+    performanceStatus.textContent = '';
     if (typeof GM_openInTab === 'function') {
-      try { GM_openInTab(EDGE_PERFORMANCE_URL, { active: true }); }
-      catch { performanceStatus.textContent = '请在 Edge 地址栏打开 ' + EDGE_PERFORMANCE_URL; }
+      try {
+        GM_openInTab(EDGE_PERFORMANCE_URL, { active: true });
+        return;
+      } catch { /* 通过下方的复制入口继续。 */ }
     }
+    performanceStatus.textContent = '请复制设置地址，再粘贴到 Edge 地址栏。';
   });
   async function copyPerformanceValue(value, destination) {
     try {
@@ -872,7 +893,7 @@
       performanceStatus.textContent = '请手动复制 ' + value + ' 到' + destination + '。';
     }
   }
-  panel.querySelector('#copy-performance').addEventListener('click', () => {
+  copyPerformance.addEventListener('click', () => {
     void copyPerformanceValue(EDGE_PERFORMANCE_URL, 'Edge 地址栏');
   });
   panel.querySelector('#copy-chaoxing-site').addEventListener('click', () => {
