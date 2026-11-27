@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通 · DeepSeek 学习助手
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.6.9
+// @version      1.6.10
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -23,13 +23,15 @@
   'use strict';
 
   const isChapter = /\/mycourse\/studentstudy(?:\/|$)/i.test(location.pathname);
+  const EXAM_PATH = /^\/exam-ans\/exam(?:\/|$)/i;
   const WORK_PATH = /^\/(?:(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork|mooc(?:2)?-ans\/work\/doHomeWorkNew|(?:mooc(?:2)?-ans\/)?api\/work)\/?$/i;
   const WORK_MODULE_PATH = /^\/ananas\/modules\/work\/index\.html$/i;
   const STANDALONE_WORK_PATH = /^\/(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork\/?$/i;
   const WORK_QUESTIONS = '.TiMu, .questionLi';
   const CHOICE_ROWS = '.answerBg, [class*="before-after"], label:has(input:is([type="radio"],[type="checkbox"]))';
   const isWork = WORK_PATH.test(location.pathname);
-  if (window.top !== window || (!isChapter && !isWork)) return;
+  const isExam = EXAM_PATH.test(location.pathname);
+  if (window.top !== window || (!isChapter && !isWork && !isExam)) return;
 
   const API_KEY = 'deepseekApiKey';
   const API_URL = 'https://api.deepseek.com/chat/completions';
@@ -291,7 +293,7 @@
   }
 
   homeChapter.textContent = chapterName();
-  setStatus(courseStatus, `自动处理已启用，正在等待${isChapter ? '课程任务' : '练习题目'}。`);
+  if (!isExam) setStatus(courseStatus, `自动处理已启用，正在等待${isChapter ? '课程任务' : '练习题目'}。`);
 
   // 隐藏字体（font-cxsecret）解析与解密。
   // 学习通把题干和选项替换成同形字体中的转义码位，DOM 文本与屏幕显示不一致；
@@ -1484,9 +1486,15 @@
     return matches.find((control) => matches.every((other) => other === control || other.contains(control))) ?? null;
   }
 
+  function verificationVisible(doc) {
+    const controls = '#verifyCodeWin, #verifyCodeTipWin, #faceRecognitionComparePop, '
+      + 'input[name*="captcha" i], iframe[src*="captcha" i], [data-testid*="proctor" i]';
+    return [...doc.querySelectorAll(controls)].some(visible);
+  }
+
   function workRestricted(doc) {
-    return /考试|监考|身份验证/.test(doc.title)
-      || [...doc.querySelectorAll('#verifyCodeWin, #verifyCodeTipWin, input[name*="captcha" i], iframe[src*="captcha" i], [data-testid*="proctor" i]')].some(visible);
+    return EXAM_PATH.test(new URL(doc.URL).pathname) || /考试|监考|身份验证/.test(doc.title)
+      || verificationVisible(doc);
   }
 
   function workAllowed(doc) {
@@ -2109,6 +2117,14 @@
       lastStatus.delete(requestStatus);
       homeStatus.textContent = '正在读取当前任务。';
     }
+    if (EXAM_PATH.test(location.pathname)) {
+      observeChapter([document]);
+      const phase = verificationVisible(document) ? '考试验证页'
+        : document.getElementById('examAnswerPage') ? '考试作答页' : '考试页面';
+      traceState('考试页面', phase);
+      setStatus(courseStatus, `${phase}，自动处理已暂停。`);
+      return;
+    }
     if (isChapter) { inspectChapter(); return; }
     observeChapter([document]);
     const url = location.href;
@@ -2492,7 +2508,7 @@
     void playCourseMedia(course, task);
   }
 
-  downloadSecretTable();
+  if (!isExam) downloadSecretTable();
   inspectPage();
   document.addEventListener('load', onFrameLoad, true);
   document.addEventListener('visibilitychange', () => {
@@ -2508,7 +2524,7 @@
   });
   document.addEventListener('resume', scheduleInspection);
   window.addEventListener('pageshow', scheduleInspection);
-  const timer = window.setInterval(scheduleInspection, 1000);
+  const timer = isExam ? null : window.setInterval(scheduleInspection, 1000);
   window.addEventListener('pagehide', (event) => {
     if (!event.persisted) {
       window.clearInterval(timer);
