@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         学习通 · DeepSeek 学习助手
+// @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
 // @version      1.7
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
