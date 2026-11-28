@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通 · DeepSeek 学习助手
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.6.10
+// @version      1.7
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -11,6 +11,7 @@
 // @grant        GM_getResourceText
 // @grant        unsafeWindow
 // @grant        GM_getValue
+// @grant        GM_info
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_openInTab
@@ -23,7 +24,7 @@
   'use strict';
 
   const isChapter = /\/mycourse\/studentstudy(?:\/|$)/i.test(location.pathname);
-  const EXAM_PATH = /^\/exam-ans\/exam(?:\/|$)/i;
+  const EXAM_PATH = /^\/(?:exam-ans\/exam(?:\/|$)|exam\/test\/reVersionTestStartNew\/?$|mooc2\/exam\/preview\/?$)/i;
   const WORK_PATH = /^\/(?:(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork|mooc(?:2)?-ans\/work\/doHomeWorkNew|(?:mooc(?:2)?-ans\/)?api\/work)\/?$/i;
   const WORK_MODULE_PATH = /^\/ananas\/modules\/work\/index\.html$/i;
   const STANDALONE_WORK_PATH = /^\/(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork\/?$/i;
@@ -34,6 +35,7 @@
   if (window.top !== window || (!isChapter && !isWork && !isExam)) return;
 
   const API_KEY = 'deepseekApiKey';
+  const PROJECT_URL = 'https://github.com/Qcunyu/chaoxing-speedrun';
   const API_URL = 'https://api.deepseek.com/chat/completions';
   const MODEL = 'deepseek-flash';
   const QUIZ = '.ans-videoquiz';
@@ -52,9 +54,11 @@
       .window { width: min(320px, calc(100vw - 20px)); background: #fff; border-radius: 8px;
         overflow: hidden; box-shadow: 0 0 0 1px #172e4f1f, 0 6px 18px #172e4f28; }
       header { display: flex; align-items: stretch; min-height: 36px; background: #196ad3; color: white; }
-      .panel-title { display: flex; align-items: center; flex: 1; padding: 0 11px; font-weight: 700;
+      .panel-title { display: flex; align-items: center; justify-content: space-between; gap: 6px;
+        flex: 1; padding: 0 11px; font-weight: 700;
         cursor: grab; touch-action: none; user-select: none; }
       .panel-title:active { cursor: grabbing; }
+      .panel-version { color: #edf5ff; font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; }
       button, input, textarea, select { font: inherit; color: inherit; }
       button { padding: 4px 8px; border: 1px solid #d0dce9; border-radius: 4px; background: #fff; cursor: pointer; }
       button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid #4693fa; outline-offset: -2px; }
@@ -66,7 +70,12 @@
       [role="tab"] { padding: 6px 0 5px; border: 0; border-radius: 0; border-bottom: 2px solid transparent; color: #526177; }
       [role="tab"]:hover, [role="tab"][aria-selected="true"] { color: #1263cf; }
       [role="tab"][aria-selected="true"] { border-bottom-color: #1263cf; font-weight: 700; }
-      [role="tabpanel"] { padding: 8px 11px 10px; max-height: min(265px, calc(100dvh - 92px)); overflow: auto; }
+      [role="tabpanel"] { padding: 8px 11px 10px; height: clamp(0px, calc(100dvh - 92px), 265px); overflow: auto; }
+      #home-chapter { display: block; overflow-wrap: anywhere; }
+      #chapter-history { margin: 8px 0 0; padding: 0; list-style: none; }
+      #chapter-history:empty { display: none; }
+      #chapter-history li { padding: 7px 0; border-top: 1px solid #e1e7ee; overflow-wrap: anywhere; }
+      #chapter-history p { margin-top: 2px; }
       .log { margin: 0; padding: 0; list-style: none; }
       .log li { display: grid; padding: 4px 0;
         border-bottom: 1px dashed #e1e7ee; color: #1764be; overflow-wrap: anywhere; }
@@ -108,7 +117,7 @@
     </style>
     <section class="window" aria-label="DeepSeek 学习助手">
       <header>
-        <span class="panel-title" title="拖动标题栏移动面板">DeepSeek 学习助手</span>
+        <span class="panel-title" title="拖动标题栏移动面板">DeepSeek 学习助手 <small class="panel-version"></small></span>
         <button id="collapse" type="button" aria-label="收起面板" aria-expanded="true" aria-controls="panel-body">−</button>
       </header>
       <div id="panel-body">
@@ -116,10 +125,12 @@
           <button type="button" role="tab" id="home-tab" aria-controls="home-panel" aria-selected="true">首页</button>
           <button type="button" role="tab" id="settings-tab" aria-controls="settings-panel" aria-selected="false" tabindex="-1">设置</button>
           <button type="button" role="tab" id="log-tab" aria-controls="log-panel" aria-selected="false" tabindex="-1">日志</button>
+          <button type="button" role="tab" id="about-tab" aria-controls="about-panel" aria-selected="false" tabindex="-1">关于</button>
         </nav>
         <section id="home-panel" role="tabpanel" aria-labelledby="home-tab" tabindex="0">
-          <div id="home-chapter"></div>
+          <strong id="home-chapter"></strong>
           <output id="home-status" aria-live="polite"></output>
+          <ul id="chapter-history" aria-label="其他章节的最近状态"></ul>
         </section>
         <section id="settings-panel" role="tabpanel" aria-labelledby="settings-tab" hidden>
           <div id="settings-content">
@@ -177,12 +188,19 @@
           <details open><summary>运行记录</summary><ol id="activity" class="log" aria-label="运行记录"></ol></details>
           <details><summary>诊断日志</summary><ol id="recent-log" class="log" aria-label="诊断日志"></ol></details>
         </section>
+        <section id="about-panel" role="tabpanel" aria-labelledby="about-tab" hidden>
+          <a class="edge-link" href="${PROJECT_URL}" target="_blank" rel="noopener noreferrer">在 GitHub 查看项目 ↗</a>
+        </section>
       </div>
     </section>`;
   document.body.append(host);
+  panel.querySelector('.panel-version').textContent = `v${GM_info.script.version}`;
 
   const homeChapter = panel.querySelector('#home-chapter');
   const homeStatus = panel.querySelector('#home-status');
+  const chapterHistory = panel.querySelector('#chapter-history');
+  const chapterHistoryKey = 'chapterHistory';
+  let activeChapterKey = '';
   const requestStatus = 'answer';
   const courseStatus = 'course';
   const lastStatus = new Map();
@@ -257,7 +275,33 @@
 
   function chapterName() {
     const name = document.querySelector('.posCatalog_active .posCatalog_name');
-    return (name?.title || name?.textContent.trim() || document.title || '学习通').slice(0, 100);
+    const heading = isExam && document.querySelector('.h2_subject')?.textContent.trim();
+    return (name?.title || name?.textContent.trim() || heading || document.title || '学习通').slice(0, 100);
+  }
+
+  function refreshHome() {
+    const params = new URLSearchParams(location.search);
+    const chapter = chapterName();
+    const id = params.get('chapterId') || params.get('workId')
+      || document.getElementById('testPaperId')?.value || params.get('examRelationId') || chapter;
+    const key = JSON.stringify([isChapter ? 'chapter' : isExam ? 'exam' : 'work',
+      params.get('courseId'), params.get('clazzid') ?? params.get('classId'), id]);
+    if (key === activeChapterKey && homeChapter.textContent === chapter) return;
+    const history = GM_getValue(chapterHistoryKey, []);
+    activeChapterKey = key;
+    homeChapter.textContent = chapter;
+    homeStatus.textContent = history.find(entry => entry.key === key)?.status || '正在读取当前任务。';
+    lastStatus.delete(courseStatus);
+    lastStatus.delete(requestStatus);
+    chapterHistory.replaceChildren(...history.filter(entry => entry.key !== key).map(entry => {
+      const row = document.createElement('li');
+      const title = document.createElement('strong');
+      title.textContent = entry.chapter;
+      const status = document.createElement('p');
+      status.textContent = entry.status;
+      row.append(title, status);
+      return row;
+    }));
   }
 
   function writeLog({ key, list, limit }, message) {
@@ -288,12 +332,18 @@
     if (lastStatus.get(channel) === message) return;
     lastStatus.set(channel, message);
     if (channel === rateStatus) rateStatus.textContent = message;
-    else if (message) homeStatus.textContent = summary;
+    else if (summary && homeStatus.textContent !== summary) {
+      homeStatus.textContent = summary;
+      const history = GM_getValue(chapterHistoryKey, []);
+      GM_setValue(chapterHistoryKey, [
+        { key: activeChapterKey, chapter: homeChapter.textContent, status: summary },
+        ...history.filter(entry => entry.key !== activeChapterKey),
+      ].slice(0, runLog.limit));
+    }
     if (message) writeLog(runLog, message);
   }
 
-  homeChapter.textContent = chapterName();
-  if (!isExam) setStatus(courseStatus, `自动处理已启用，正在等待${isChapter ? '课程任务' : '练习题目'}。`);
+  refreshHome();
 
   // 隐藏字体（font-cxsecret）解析与解密。
   // 学习通把题干和选项替换成同形字体中的转义码位，DOM 文本与屏幕显示不一致；
@@ -1039,7 +1089,7 @@
     scheduleInspection();
   });
 
-  function askDeepSeek(prompt, key, choiceQuestion = false) {
+  function askDeepSeek(prompt, key, choiceQuestion = false, maxTokens = 1500) {
     const startedAt = performance.now();
     const mode = choiceQuestion === 'text' ? '填空／简答' : choiceQuestion ? '选择题' : '手动解析';
     const report = (outcome) => trace('DeepSeek 请求', `${mode}，${outcome}，耗时 ${Math.round(performance.now() - startedAt)} ms`);
@@ -1058,7 +1108,7 @@
         data: JSON.stringify({
           model: MODEL,
           thinking: { type: 'disabled' },
-          max_tokens: 1500,
+          max_tokens: maxTokens,
           ...(choiceQuestion ? { response_format: { type: 'json_object' } } : {}),
           messages: [
             { role: 'system', content: instructions },
@@ -1194,11 +1244,16 @@
   }
 
   // 当前页面上的练习文档（章节页里可能在多层框架中），以及它的题目文本行。
+  function answerRoute(doc) {
+    const path = new URL(doc.URL).pathname;
+    return WORK_PATH.test(path) || EXAM_PATH.test(path);
+  }
+
   function currentWorkDocument() {
     const documents = [document, ...chapterDocuments(getChapterFrame()?.contentDocument)];
     return documents.find((doc) => {
       try {
-        return WORK_PATH.test(new URL(doc.URL).pathname);
+        return answerRoute(doc);
       } catch {
         return false;
       }
@@ -1218,7 +1273,8 @@
   function workGroups(scope) {
     const doc = scope.ownerDocument ?? scope;
     // 独立作业和章节测验有不同的题目容器，混扫会把列表外框也算成一道题。
-    const preferred = STANDALONE_WORK_PATH.test(new URL(doc.URL).pathname) ? '.questionLi' : '.TiMu';
+    const path = new URL(doc.URL).pathname;
+    const preferred = STANDALONE_WORK_PATH.test(path) || EXAM_PATH.test(path) ? '.questionLi' : '.TiMu';
     const primary = [...scope.querySelectorAll(preferred)].filter(visible);
     const selector = primary.length ? preferred : WORK_QUESTIONS;
     const groups = primary.length ? primary : [...scope.querySelectorAll(selector)].filter(visible);
@@ -1404,6 +1460,8 @@
 
   function workJudgmentLabel(elements) {
     for (const element of elements) {
+      const value = element?.getAttribute('data');
+      if (value === 'true' || value === 'false') return value === 'true' ? '正确' : '错误';
       const label = element?.getAttribute?.('aria-label')?.trim();
       if (!label) continue;
       const match = /^(正确|错误|对|错|是|否|√|×)(?:的?选[项择])?$/.exec(label);
@@ -1415,6 +1473,7 @@
   // 读取一道练习：能完整还原时返回 { question }，否则返回失败原因
   // （hidden 表示题干或选项被隐藏字体占用且未能还原，unreadable 表示结构无法识别）。
   function readWorkQuestion(group, session) {
+    const exam = EXAM_PATH.test(new URL(group.ownerDocument.URL).pathname);
     const title = group.querySelector('.fontLabel') ?? group.querySelector('h3, .question-title');
     if (!title || !visible(title)) return { reason: 'unreadable', detail: '题干未显示' };
     const stem = secretElementText(title, session, true);
@@ -1426,7 +1485,8 @@
     const typeCode = group.querySelector('input[type="hidden"][name^="answertype"]')?.value;
     const kindLabel = group.querySelector('.newZy_TItle, .colorShallow')?.innerText?.trim()
       || stem.text.match(/^[【(（]?\s*(?:单项选择|多项选择|单选|多选|判断|填空|简答|论述)(?:题)?/)?.[0] || '';
-    const kind = { text: ({ 0: '单选题', 1: '多选题', 2: '填空题', 3: '判断题', 4: '简答题' })[typeCode] || kindLabel };
+    const codedKind = ({ 0: '单选题', 1: '多选题', 2: '填空题', 3: '判断题', 4: '简答题', 6: exam ? '论述题' : '' })[typeCode];
+    const kind = { text: exam && kindLabel ? kindLabel : codedKind || kindLabel };
 
     const rows = [...group.querySelectorAll(CHOICE_ROWS)].filter((row) => {
       return visible(row) && !row.parentElement.closest(CHOICE_ROWS);
@@ -1434,8 +1494,10 @@
     const judgment = /判断/.test(kind.text);
     const choices = rows.map((row) => {
       const input = row.querySelector('input:is([type="radio"],[type="checkbox"])');
-      const control = row.matches('[role="radio"], [role="checkbox"], [aria-checked], [onclick]') ? row
-        : row.querySelector('[role="radio"], [role="checkbox"], [aria-checked], [onclick]');
+      const judgmentControl = exam && judgment && row.querySelector('span[data="true"], span[data="false"]');
+      const control = judgmentControl || (row.matches('[role="radio"], [role="checkbox"], [aria-checked], [onclick]') ? row
+        : row.querySelector('[role="radio"], [role="checkbox"], [aria-checked], [onclick]'))
+        || (exam && row.matches('.answerBg') ? row : null);
       const decoded = secretElementText(row.querySelector('.answer_p, .fl.after') ?? row, session, true);
       unknown += decoded.unknown;
       total += decoded.total;
@@ -1471,8 +1533,14 @@
       catch (error) { return { reason: 'editor', detail: '读取编辑器失败：' + error.message }; }
       if (current.includes(null)) return { reason: 'editor', detail: '编辑区与表单尚未一致或含非文本答案' };
       const type = /填空/.test(kind.text) || (genericText && (count || fields.length > 1)) ? '填空'
-        : genericText ? '文本作答' : '简答';
+        : genericText ? '文本作答' : /论述/.test(kind.text) ? '论述' : '简答';
       const data = { stem: stem.text, type, fields: fields.length };
+      const limits = fields.flatMap(({ element }, index) => {
+        const min = Number(element.getAttribute('wordminnum')) || 0;
+        const max = Number(element.getAttribute('wordmaxnum')) || 0;
+        return min || max ? [{ slot: index + 1, min, max }] : [];
+      });
+      if (limits.length) data.answerLength = limits;
       return { question: { group, type: 'text', fields, data, answered: current.every(Boolean) } };
     }
     return { reason: 'unreadable' };
@@ -1488,38 +1556,33 @@
 
   function verificationVisible(doc) {
     const controls = '#verifyCodeWin, #verifyCodeTipWin, #faceRecognitionComparePop, '
-      + 'input[name*="captcha" i], iframe[src*="captcha" i], [data-testid*="proctor" i]';
+      + 'input[name*="captcha" i], iframe[src*="captcha" i]';
     return [...doc.querySelectorAll(controls)].some(visible);
   }
 
-  function workRestricted(doc) {
-    return EXAM_PATH.test(new URL(doc.URL).pathname) || /考试|监考|身份验证/.test(doc.title)
-      || verificationVisible(doc);
-  }
-
   function workAllowed(doc) {
-    if (!WORK_PATH.test(new URL(doc.URL).pathname)) return false;
+    if (!answerRoute(doc)) return false;
     for (let current = doc; current; current = current.defaultView?.frameElement?.ownerDocument) {
-      if (workRestricted(current)) return false;
+      if (verificationVisible(current)) return false;
     }
     return true;
   }
 
   function findChapterWork(taskFrame, taskDocument) {
     if (!taskDocument) return null;
-    if (WORK_PATH.test(new URL(taskDocument.URL).pathname)) return taskDocument;
+    if (answerRoute(taskDocument)) return taskDocument;
     const route = new URL(taskFrame.src || taskDocument.URL).pathname;
     if (WORK_MODULE_PATH.test(route)) {
       const nested = taskDocument.querySelector('iframe#frame_content');
-      if (visible(nested) && nested.contentDocument && WORK_PATH.test(new URL(nested.contentDocument.URL).pathname)) {
+      if (visible(nested) && nested.contentDocument && answerRoute(nested.contentDocument)) {
         return nested.contentDocument;
       }
       traceState('章节测验入口', '正在检查测验外层框架内的答题表单');
     }
-    return chapterDocuments(taskDocument).find((doc) => WORK_PATH.test(new URL(doc.URL).pathname));
+    return chapterDocuments(taskDocument).find(answerRoute);
   }
 
-  function workTextAnswers(result, slots) {
+  function workTextAnswers(result, slots, question) {
     if (result.truncated) return { issue: '模型输出被截断' };
     let response;
     try { response = JSON.parse(result.message); }
@@ -1540,8 +1603,17 @@
     } else {
       return { issue: '模型未返回可识别的答题字段' };
     }
-    if (!values.every(value => typeof value === 'string' && value.length <= 800 && answerText(value))) {
-      return { issue: '模型返回了空白、超长或非文本答案' };
+    if (!values.every(value => typeof value === 'string' && answerText(value))) {
+      return { issue: '模型返回了空白或非文本答案' };
+    }
+    for (const { slot, min, max } of question.data.answerLength ?? []) {
+      const field = question.fields[slot - 1];
+      if (workFieldText(field)) continue;
+      const value = values[slot - 1].trim();
+      const count = field.editor?.pureWordCount?.(value) ?? Array.from(value.replace(/\s+/g, '')).length;
+      if (count < min || (max && count > max)) {
+        return { issue: `第 ${slot} 个答题框要求 ${min || 1}–${max || '不限'} 字，本次约 ${count} 字` };
+      }
     }
     return { values };
   }
@@ -1606,12 +1678,15 @@
       const prompt = textQuestion ? JSON.stringify({
         ...question.data,
         answerSlots: slots,
+        ...(question.data.answerLength ? { lengthInstruction: '按每个 slot 的 min 和 max 字数写作。max 为 0 表示没有上限。' } : {}),
         ...(attempt.formatIssue ? { correction: `上一条响应格式有误：${attempt.formatIssue}。请按 answerSlots 重新输出 JSON。` } : {}),
       }) : attempt.signature;
-      const result = await askDeepSeek(prompt, key, textQuestion ? 'text' : true);
+      const requiredLength = (question.data.answerLength ?? []).reduce((sum, limit) => sum + limit.min, 0);
+      const maxTokens = Math.min(16000, Math.max(1500, requiredLength * 3 + 512));
+      const result = await askDeepSeek(prompt, key, textQuestion ? 'text' : true, maxTokens);
       if (!inCurrentPage() || state.attempt !== attempt || keyRevision !== attempt.keyRevision) return;
       if (!textQuestion) { attempt.result = result; return; }
-      const parsed = workTextAnswers(result, slots);
+      const parsed = workTextAnswers(result, slots, question);
       if (parsed.values) {
         attempt.result = parsed;
       } else if (parsed.issue && !attempt.formatIssue) {
@@ -1648,8 +1723,14 @@
 
   // 学习通的"确认提交？"弹窗没有固定 class/id，可能挂在顶层文档也可能在练习 iframe 里。
   // 先用常见容器 class 找，再按"确认提交"这段文字向上找容器，最后排除一开始点的提交按钮。
-  function findSubmitConfirm(state) {
+  function findSubmitConfirm(doc, state) {
     if (Date.now() - (state.submittedAt ?? 0) > 20000) return null;
+    if (EXAM_PATH.test(new URL(doc.URL).pathname)) {
+      const dialog = doc.getElementById('submitConfirmPop');
+      const prompt = dialog?.querySelector('.popWord')?.textContent.trim();
+      const control = dialog?.querySelector('.confirm');
+      return /^确认交卷[？?]?$/.test(prompt) && usable(control) ? () => control.click() : null;
+    }
     const documents = [...new Set([
       document,
       getChapterFrame()?.contentDocument,
@@ -1702,10 +1783,11 @@
       }
       return;
     }
-    const confirm = findSubmitConfirm(state);
+    const exam = EXAM_PATH.test(new URL(doc.URL).pathname);
+    const confirm = findSubmitConfirm(doc, state);
     if (confirm && !state.confirmed) {
       state.confirmed = true;
-      setStatus(requestStatus, '已点击练习确认提交。');
+      setStatus(requestStatus, exam ? '已确认交卷，等待学习通反馈。' : '已点击练习确认提交。');
       trace('测验提交', '通过平台原生确认弹窗提交');
       state.confirmControl = confirm;
       confirm();
@@ -1717,10 +1799,71 @@
     }
   }
 
+  function assessExamPage(doc, groups) {
+    const start = Number(doc.getElementById('start')?.value);
+    const summary = doc.querySelector('#tabMarkingLeft .mark_info')?.textContent ?? '';
+    const total = Number(summary.match(/题量\s*[：:]\s*(\d+)/)?.[1]);
+    const attemptId = doc.getElementById('testUserRelationId')?.value;
+    const records = GM_getValue('examProgress', []);
+    const prior = records.find(record => record.id === attemptId && record.total === total);
+    const answered = new Set(prior?.answered ?? []);
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(total) || start + groups.length > total) {
+      return { start: null, total: null, complete: false };
+    }
+    for (let i = 0; i < groups.length; i++) answered.add(start + i);
+    if (attemptId && answered.size !== prior?.answered.length) {
+      GM_setValue('examProgress', [
+        { id: attemptId, total, answered: [...answered] },
+        ...records.filter(record => record.id !== attemptId),
+      ].slice(0, 24));
+    }
+    return { start, total, complete: answered.size === total };
+  }
+
+  function advanceExam(doc, state, pageKey, groups) {
+    const { start, total, complete } = assessExamPage(doc, groups);
+    if (start != null && start + groups.length < total) {
+      const navigation = doc.querySelector('.nextDiv');
+      const next = navigation && workControl(navigation, /^(?:下一题|下一页)$/, true);
+      const view = doc.defaultView;
+      const nativeView = typeof view?.getTheNextQuestion === 'function' ? view : editorWindow(doc);
+      if (!next && typeof nativeView?.getTheNextQuestion !== 'function') {
+        setStatus(requestStatus, '本页已作答，等待学习通显示下一题入口。');
+        return;
+      }
+      state.advanced = pageKey;
+      setStatus(requestStatus, '本页已作答，正在打开下一页试题。');
+      if (next) next.click();
+      else nativeView.getTheNextQuestion(groups.length);
+      return;
+    }
+    if (!complete) {
+      setStatus(requestStatus, '本页已作答，等待核对整张试卷的题量和答题状态。');
+      return;
+    }
+    const submit = doc.querySelector('.subNav .completeBtn[onclick*="answerDirectSubmit"]');
+    if (usable(submit)) {
+      state.submittedAt = Date.now();
+      state.submitControl = submit;
+      setStatus(requestStatus, '试卷作答完成，等待交卷确认。');
+      submit.click();
+      return;
+    }
+    const review = [...doc.querySelectorAll('.nextDiv a')].find(control => usable(control)
+      && (control.getAttribute('onclick')?.includes('topreview') || control.textContent.trim() === '下一步'));
+    if (review) {
+      state.advanced = pageKey;
+      setStatus(requestStatus, '试卷作答完成，正在打开学习通交卷预览。');
+      review.click();
+    } else setStatus(requestStatus, '试卷作答完成，等待学习通显示交卷入口。');
+  }
+
   function inspectWork(doc, inCurrentPage) {
     if (doc.readyState === 'loading' || !inCurrentPage()) return;
+    const path = new URL(doc.URL).pathname;
+    const exam = EXAM_PATH.test(path);
     if (!workAllowed(doc)) {
-      setStatus(requestStatus, '测验显示验证或考试限制，需要你手动处理。');
+      setStatus(requestStatus, '学习通正在验证，等待作答控件恢复。');
       return;
     }
     let state = workStates.get(doc);
@@ -1728,9 +1871,21 @@
       inspectWorkSubmission(doc, state);
       return;
     }
-    const scope = doc.querySelector('#RightCon') ?? doc;
+    const examForm = exam && doc.querySelector('form#submitTest');
+    if (exam && (!examForm || !doc.getElementById('examAnswerPage')
+        || doc.getElementById('teacherBrowseMode')?.value === 'true')) {
+      setStatus(requestStatus, /^\/mooc2\/exam\/preview\/?$/i.test(path)
+        ? '已进入学习通交卷预览。' : '等待学习通加载考试作答页。');
+      return;
+    }
+    const offset = exam ? Number(doc.getElementById('start')?.value) || 0 : 0;
+    const scope = examForm || doc.querySelector('#RightCon') || doc;
     const groups = workGroups(scope);
     if (!groups.length) {
+      if (exam) {
+        setStatus(requestStatus, '等待考试题目和作答控件加载。');
+        return;
+      }
       const startedAt = workStartedAt.get(doc);
       if (startedAt != null) {
         if (Date.now() - startedAt >= 8000) traceState('测验入口', '点击开始后仍未看到题目');
@@ -1755,7 +1910,7 @@
       if (result.question) return [];
       const reason = result.reason === 'hidden' ? (secret.face ? '未映射字形' : secret.reason)
         : result.detail || '未识别题型或控件';
-      return [`第 ${index + 1} 题：${reason}`];
+      return [`第 ${offset + index + 1} 题：${reason}`];
     }).join('；');
     traceState('测验题目', `可见 ${groups.length}，可读 ${questions.length}，缺字 ${hiddenChars}，${fontNote}${reasons ? '；' + reasons : ''}`);
     if (!questions.length) {
@@ -1778,7 +1933,7 @@
       return JSON.stringify([occurrence, question.data]);
     }
     const keys = questions.map(questionKey);
-    const pageKey = JSON.stringify(keys);
+    const pageKey = JSON.stringify([offset, keys]);
     if (state.advanced === pageKey) return;
     if (state.attempt?.pending) { touchStall(course); return; }
     let held = '';
@@ -1787,7 +1942,7 @@
       if (prior?.keyRevision === keyRevision && prior.expected) {
         const actual = q.type === 'text' ? q.fields.map(workFieldText) : q.choices.map(workChoiceState);
         if (JSON.stringify(actual) !== JSON.stringify(prior.expected)) {
-          held = '页面未保留第 ' + (groups.indexOf(q.group) + 1) + ' 题的写入结果';
+          held = '页面未保留第 ' + (offset + groups.indexOf(q.group) + 1) + ' 题的写入结果';
         }
         return false;
       }
@@ -1799,7 +1954,11 @@
         setStatus(requestStatus, '本页暂停提交：' + (held || reasons) + '。', '还有题目待处理，详情见日志。');
         return;
       }
-      const standalone = STANDALONE_WORK_PATH.test(new URL(doc.URL).pathname);
+      if (exam) {
+        if (inCurrentPage()) advanceExam(doc, state, pageKey, groups);
+        return;
+      }
+      const standalone = STANDALONE_WORK_PATH.test(path);
       // 新版作业的操作栏可能与题目列表同级，而非嵌在答题区内。
       const controls = standalone ? doc : scope;
       const next = workControl(controls, /^(?:下一题|下一页)$/, true);
@@ -1827,7 +1986,7 @@
     }
     state.attempt = attempt;
     if (Date.now() < attempt.retryAt) { touchStall(course); return; }
-    const questionNumber = groups.indexOf(selected.group) + 1;
+    const questionNumber = offset + groups.indexOf(selected.group) + 1;
     if (!attempt.result) { void requestWorkAnswer(state, selected, key, inCurrentPage, questionNumber); return; }
     try {
       const stillCurrent = () => {
@@ -1844,8 +2003,8 @@
       }
       attempt.expected = selected.type === 'text' ? selected.fields.map(workFieldText) : selected.choices.map(workChoiceState);
       touchStall(course);
-      setStatus(requestStatus, `练习第 ${questionNumber} 题已填写，等待页面复核。`,
-        `练习进度 ${questions.filter(q => q.answered).length + 1}/${groups.length}`);
+      setStatus(requestStatus, `${exam ? '试卷' : '练习'}第 ${questionNumber} 题已填写，等待页面复核。`,
+        `本页已答 ${questions.filter(q => q.answered).length + 1}/${groups.length} 题`);
       scheduleInspection();
     } catch (error) {
       const cause = error instanceof SyntaxError ? '模型返回的格式不正确' : error.message;
@@ -2110,21 +2269,7 @@
   }
 
   function inspectPage() {
-    const chapter = chapterName();
-    if (homeChapter.textContent !== chapter) {
-      homeChapter.textContent = chapter;
-      lastStatus.delete(courseStatus);
-      lastStatus.delete(requestStatus);
-      homeStatus.textContent = '正在读取当前任务。';
-    }
-    if (EXAM_PATH.test(location.pathname)) {
-      observeChapter([document]);
-      const phase = verificationVisible(document) ? '考试验证页'
-        : document.getElementById('examAnswerPage') ? '考试作答页' : '考试页面';
-      traceState('考试页面', phase);
-      setStatus(courseStatus, `${phase}，自动处理已暂停。`);
-      return;
-    }
+    refreshHome();
     if (isChapter) { inspectChapter(); return; }
     observeChapter([document]);
     const url = location.href;
@@ -2377,7 +2522,7 @@
   }
 
   function inspectChapter() {
-    if (workRestricted(document)) { setStatus(courseStatus, '页面显示验证或考试限制。'); return; }
+    if (verificationVisible(document)) { setStatus(courseStatus, '学习通正在验证。'); return; }
     const frame = getChapterFrame();
     const chapterDocument = frame?.contentDocument;
     const tabs = getLessonTabs();
@@ -2394,7 +2539,7 @@
     }
     const documents = chapterDocuments(chapterDocument);
     observeChapter(documents);
-    if (documents.some(workRestricted)) { setStatus(courseStatus, '任务显示验证或考试限制。'); return; }
+    if (documents.some(verificationVisible)) { setStatus(courseStatus, '当前任务正在进行学习通验证。'); return; }
     if (dismissLeavePrompt()) return;
     if (!chapterDocument || chapterDocument === course.departing || chapterDocument.readyState !== 'complete') {
       const loading = chapterDocument && chapterDocument === course.departing ? '等待旧文档卸载'
@@ -2508,7 +2653,7 @@
     void playCourseMedia(course, task);
   }
 
-  if (!isExam) downloadSecretTable();
+  downloadSecretTable();
   inspectPage();
   document.addEventListener('load', onFrameLoad, true);
   document.addEventListener('visibilitychange', () => {
@@ -2524,7 +2669,7 @@
   });
   document.addEventListener('resume', scheduleInspection);
   window.addEventListener('pageshow', scheduleInspection);
-  const timer = isExam ? null : window.setInterval(scheduleInspection, 1000);
+  const timer = window.setInterval(scheduleInspection, 1000);
   window.addEventListener('pagehide', (event) => {
     if (!event.persisted) {
       window.clearInterval(timer);
