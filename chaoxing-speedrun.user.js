@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.7
+// @version      1.7.1
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -36,12 +36,15 @@
 
   const API_KEY = 'deepseekApiKey';
   const PROJECT_URL = 'https://github.com/Qcunyu/chaoxing-speedrun';
+  const SCRIPTCAT_URL = 'https://scriptcat.org/zh-CN/script-show-page/9309';
   const API_URL = 'https://api.deepseek.com/chat/completions';
+  const BALANCE_URL = 'https://api.deepseek.com/user/balance';
   const MODEL = 'deepseek-flash';
   const QUIZ = '.ans-videoquiz';
   const EXTENDED_VIDEO_RATES = new Set([4, 8, 16]);
   const EDGE_PERFORMANCE_URL = 'edge://settings/system/managePerformance';
   const CHAOXING_SITE_PATTERN = '[*.]chaoxing.com';
+  const isEdge = /\bEdg\//.test(navigator.userAgent);
   const QUIZ_INPUTS = '.ans-videoquiz-opt input[type="radio"], .ans-videoquiz-opt input[type="checkbox"], input[name="ans-videoquiz-opt"][type="radio"], input[name="ans-videoquiz-opt"][type="checkbox"]';
 
   const host = document.createElement('div');
@@ -76,6 +79,15 @@
       #chapter-history:empty { display: none; }
       #chapter-history li { padding: 7px 0; border-top: 1px solid #e1e7ee; overflow-wrap: anywhere; }
       #chapter-history p { margin-top: 2px; }
+      #home-reminders { margin: 8px 0; padding: 0; list-style: none; }
+      #home-reminders li { display: flex; gap: 8px; align-items: center; justify-content: space-between;
+        padding: 6px 8px; margin-top: 4px; border-radius: 5px; background: #fff6e2; color: #714708; }
+      #home-reminders button { flex: none; padding: 2px 6px; background: transparent; border-color: #d9b778; }
+      .about-links { display: grid; gap: 8px; justify-items: start; }
+      .setting-highlight { border-radius: 4px; outline: 2px solid #407fc5; outline-offset: 2px;
+        animation: setting-pulse 1.7s ease-in-out 3; }
+      @keyframes setting-pulse { 50% { background-color: #dcecff; outline-color: #92baf0; } }
+      @media (prefers-reduced-motion: reduce) { .setting-highlight { animation: none; } }
       .log { margin: 0; padding: 0; list-style: none; }
       .log li { display: grid; padding: 4px 0;
         border-bottom: 1px dashed #e1e7ee; color: #1764be; overflow-wrap: anywhere; }
@@ -106,6 +118,8 @@
       .edge-site code { min-width: 0; overflow-wrap: anywhere; }
       .edge-site button { padding: 1px 6px; border: 0; background: #eaf2fc; color: #155bb0; white-space: nowrap; }
       .edge-site button:hover { background: #dceafe; }
+      .edge-confirm { display: flex; align-items: center; gap: 5px; margin-top: 6px; }
+      .edge-confirm input { width: auto; margin: 0; }
       #copy-performance { display: block; margin-top: 5px; padding: 0; border: 0; background: transparent; }
       button[type="submit"] { background: #196ad3; color: white; border-color: #196ad3; }
       button:disabled { opacity: .6; cursor: wait; }
@@ -130,6 +144,11 @@
         <section id="home-panel" role="tabpanel" aria-labelledby="home-tab" tabindex="0">
           <strong id="home-chapter"></strong>
           <output id="home-status" aria-live="polite"></output>
+          <ul id="home-reminders" aria-label="设置提醒" hidden>
+            <li id="reminder-key" hidden><span>添加 DeepSeek 密钥后即可自动答题。</span><button type="button" data-setting="key">去设置</button></li>
+            <li id="reminder-balance" hidden><span>DeepSeek 已暂停答题请求，请补充余额后复查。</span><button type="button" data-setting="balance">去设置</button></li>
+            <li id="reminder-edge" hidden><span>尚未确认 Edge 已把学习通设为保持活动。</span><button type="button" data-setting="edge">去设置</button></li>
+          </ul>
           <ul id="chapter-history" aria-label="其他章节的最近状态"></ul>
         </section>
         <section id="settings-panel" role="tabpanel" aria-labelledby="settings-tab" hidden>
@@ -144,6 +163,11 @@
             <div id="key-saved" hidden>
               <span>DeepSeek API Key 已保存</span>
               <button id="reset-key" type="button">重置</button>
+            </div>
+            <div id="balance-setting" class="actions" hidden>
+              <a class="edge-link" href="https://platform.deepseek.com/" target="_blank" rel="noopener noreferrer">DeepSeek 控制台</a>
+              <button id="check-balance" type="button">检查余额</button>
+              <output id="balance-status" aria-live="polite"></output>
             </div>
             <label class="setting-row" for="answer-delay">答题间隔（秒）
               <input id="answer-delay" type="number" step="1" min="0" max="120">
@@ -164,7 +188,7 @@
             <label class="setting-row" for="mute-video">静音播放
               <input id="mute-video" type="checkbox">
             </label>
-            <aside class="edge-settings" aria-label="Edge 保持站点活动">
+            <aside id="edge-setting" class="edge-settings" aria-label="Edge 保持站点活动">
               <p>找到「使这些站点保持活动状态」 <a id="open-performance" class="edge-link" href="${EDGE_PERFORMANCE_URL}">Edge 设置</a></p>
               <p>点「添加站点」，粘贴下方规则，再点「添加」。</p>
               <div class="edge-site">
@@ -172,6 +196,7 @@
               </div>
               <button id="copy-performance" class="edge-link" type="button" hidden>复制设置地址</button>
               <output id="performance-status" aria-live="polite"></output>
+              <label class="edge-confirm" id="edge-confirm" hidden><input id="edge-confirmed" type="checkbox">我已在 Edge 添加此站点规则</label>
             </aside>
           </div>
           <div id="key-reset-confirmation" role="group" aria-labelledby="key-reset-title" hidden>
@@ -189,7 +214,10 @@
           <details><summary>诊断日志</summary><ol id="recent-log" class="log" aria-label="诊断日志"></ol></details>
         </section>
         <section id="about-panel" role="tabpanel" aria-labelledby="about-tab" hidden>
-          <a class="edge-link" href="${PROJECT_URL}" target="_blank" rel="noopener noreferrer">在 GitHub 查看项目 ↗</a>
+          <div class="about-links">
+            <a class="edge-link" href="${PROJECT_URL}" target="_blank" rel="noopener noreferrer">在 GitHub 查看项目 ↗</a>
+            <a class="edge-link" href="${SCRIPTCAT_URL}" target="_blank" rel="noopener noreferrer">在 ScriptCat 查看脚本 ↗</a>
+          </div>
         </section>
       </div>
     </section>`;
@@ -210,6 +238,12 @@
   const keySaved = panel.querySelector('#key-saved');
   const settingsContent = panel.querySelector('#settings-content');
   const keyConfirmation = panel.querySelector('#key-reset-confirmation');
+  const balanceSetting = panel.querySelector('#balance-setting');
+  const balanceStatus = panel.querySelector('#balance-status');
+  const checkBalance = panel.querySelector('#check-balance');
+  const edgeConfirmed = panel.querySelector('#edge-confirmed');
+  const reminders = panel.querySelector('#home-reminders');
+  let balanceLow = GM_getValue('deepseekBalanceLow', false);
   const resetKey = panel.querySelector('#reset-key');
   const cancelReset = panel.querySelector('#cancel-key-reset');
   const answerDelay = panel.querySelector('#answer-delay');
@@ -233,6 +267,23 @@
   skipDelay.value = String(GM_getValue('skipDelaySeconds', 90));
   videoRate.value = String(GM_getValue('videoRate', ''));
   muteVideo.checked = GM_getValue('muteVideo', true);
+  edgeConfirmed.checked = GM_getValue('edgeSiteConfirmed', false);
+  panel.querySelector('#edge-confirm').hidden = !isEdge;
+
+  function updateReminders() {
+    const hasKey = Boolean(GM_getValue(API_KEY, ''));
+    panel.querySelector('#reminder-key').hidden = hasKey;
+    panel.querySelector('#reminder-balance').hidden = !hasKey || !balanceLow;
+    panel.querySelector('#reminder-edge').hidden = !isEdge || edgeConfirmed.checked;
+    reminders.hidden = [...reminders.children].every(item => item.hidden);
+  }
+
+  function setBalanceLow(low) {
+    if (balanceLow === low) return;
+    balanceLow = low;
+    GM_setValue('deepseekBalanceLow', low);
+    updateReminders();
+  }
 
   function logRow({ timestamp, chapter, message }) {
     const row = document.createElement('li');
@@ -951,6 +1002,10 @@
   panel.querySelector('#copy-chaoxing-site').addEventListener('click', () => {
     void copyPerformanceValue(CHAOXING_SITE_PATTERN, '「添加站点」的输入框');
   });
+  edgeConfirmed.addEventListener('change', () => {
+    GM_setValue('edgeSiteConfirmed', edgeConfirmed.checked);
+    updateReminders();
+  });
 
   const header = panel.querySelector('.panel-title');
   let position = GM_getValue('panelPosition', null);
@@ -1035,13 +1090,33 @@
     (keyEditor.hidden ? resetKey : keyInput).focus();
   }
 
+  let highlightTimer;
+  reminders.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-setting]');
+    if (!button) return;
+    showTab(panel.getElementById('settings-tab'));
+    const [target, control] = {
+      key: [keyEditor, keyInput],
+      balance: [balanceSetting, checkBalance],
+      edge: [panel.getElementById('edge-setting'), panel.getElementById('open-performance')],
+    }[button.dataset.setting];
+    panel.querySelector('.setting-highlight')?.classList.remove('setting-highlight');
+    target.classList.add('setting-highlight');
+    target.scrollIntoView({ block: 'nearest' });
+    control.focus({ preventScroll: true });
+    window.clearTimeout(highlightTimer);
+    highlightTimer = window.setTimeout(() => target.classList.remove('setting-highlight'), 5200);
+  });
+
   function showKeyView(confirm = false) {
     const saved = Boolean(GM_getValue(API_KEY, ''));
     const confirming = saved && confirm;
     keyEditor.hidden = saved;
     keySaved.hidden = !saved;
+    balanceSetting.hidden = !saved;
     settingsContent.hidden = confirming;
     keyConfirmation.hidden = !confirming;
+    updateReminders();
     placePanel();
   }
 
@@ -1054,6 +1129,8 @@
     }
     GM_setValue(API_KEY, key);
     keyRevision++;
+    setBalanceLow(false);
+    balanceStatus.textContent = '';
     keyInput.value = '';
     keyStatus.textContent = '';
     showKeyView();
@@ -1081,6 +1158,8 @@
     if (keyConfirmation.hidden) return;
     GM_setValue(API_KEY, '');
     keyRevision++;
+    setBalanceLow(false);
+    balanceStatus.textContent = '';
     keyInput.value = '';
     keyStatus.textContent = '';
     setStatus(requestStatus, '密钥已重置，请重新填写。');
@@ -1089,8 +1168,46 @@
     scheduleInspection();
   });
 
+  checkBalance.addEventListener('click', () => {
+    const key = GM_getValue(API_KEY, '');
+    if (!key || checkBalance.disabled) return;
+    const revision = keyRevision;
+    checkBalance.disabled = true;
+    balanceStatus.textContent = '正在检查余额…';
+    const finish = (message, available) => {
+      checkBalance.disabled = false;
+      if (revision !== keyRevision || GM_getValue(API_KEY, '') !== key) return;
+      balanceStatus.textContent = message;
+      if (available === undefined) return;
+      const resumed = available && balanceLow;
+      setBalanceLow(!available);
+      if (resumed) {
+        keyRevision++;
+        scheduleInspection();
+      }
+    };
+    const failed = () => finish('暂时无法查询余额，请稍后重试。');
+    GM_xmlhttpRequest({
+      method: 'GET', url: BALANCE_URL, anonymous: true, redirect: 'error',
+      headers: { Authorization: `Bearer ${key}` }, timeout: 15000,
+      onload(response) {
+        if (response.status === 401) { finish('密钥未通过验证，请检查设置。'); return; }
+        if (response.status === 402) { finish('余额不足，请在控制台补充后再检查。', false); return; }
+        if (response.status !== 200) { failed(); return; }
+        let available;
+        try { available = JSON.parse(response.responseText).is_available; }
+        catch { failed(); return; }
+        if (typeof available !== 'boolean') { failed(); return; }
+        finish(available ? '余额可用。' : '余额不足，请在控制台补充后再检查。', available);
+      },
+      onerror: failed,
+      ontimeout: failed,
+    });
+  });
+
   function askDeepSeek(prompt, key, choiceQuestion = false, maxTokens = 1500) {
     const startedAt = performance.now();
+    const revision = keyRevision;
     const mode = choiceQuestion === 'text' ? '填空／简答' : choiceQuestion ? '选择题' : '手动解析';
     const report = (outcome) => trace('DeepSeek 请求', `${mode}，${outcome}，耗时 ${Math.round(performance.now() - startedAt)} ms`);
     const instructions = choiceQuestion === 'text'
@@ -1118,6 +1235,10 @@
         timeout: 45000,
         onload(response) {
           report(`HTTP ${response.status}`);
+          if ((response.status === 402 || response.status === 200)
+              && revision === keyRevision && GM_getValue(API_KEY, '') === key) {
+            setBalanceLow(response.status === 402);
+          }
           const errors = {
             401: '鉴权失败，请在脚本菜单检查 DeepSeek API Key。',
             402: 'DeepSeek 账户余额不足。',
@@ -1174,6 +1295,11 @@
   let course;
   let observedDocuments = [];
   let inspectionQueued = false;
+  const recoveryStorageKey = 'chaoxing-helper-recovery';
+  const recoveryDelay = 5000;
+  let recoveryReason = '';
+  let recoveryWait;
+  let recoveryNavigating = false;
   const chapterObserver = new MutationObserver(scheduleInspection);
   const workStates = new WeakMap();
   const workStartedAt = new WeakMap();
@@ -1285,7 +1411,7 @@
   function visibleWorkGroups() {
     const doc = currentWorkDocument();
     if (!doc || !workAllowed(doc)) return { doc: null, groups: [] };
-    return { doc, groups: workGroups(doc.querySelector('#RightCon') ?? doc) };
+    return { doc, groups: workGroups(examScope(doc) || doc.querySelector('#RightCon') || doc) };
   }
 
   // 校准：用页面上显示的真实文字补全隐藏字体对照，只接受逐位对齐的结果。
@@ -1329,12 +1455,19 @@
   });
 
   function quizButton(quiz, id) {
-    const button = quiz.querySelector(id);
-    return usable(button) ? button : null;
+    const selectors = {
+      submit: '#videoquiz-submit, .ans-videoquiz-submit:not(#videoquiz-submitting)',
+      continue: '#videoquiz-continue, .ans-videoquiz-continue',
+      retry: '#videoquiz-retry, #knowledgeBack',
+    };
+    const control = [...quiz.querySelectorAll(selectors[id])].find(usable);
+    if (control) return control;
+    const labels = { submit: /^提交(?:答案)?$/, continue: /^继续学习$/, retry: /^(?:重新答题|重试|再答一次)$/ };
+    return workControl(quiz.querySelector('.tkTopic_oper') ?? quiz, labels[id], true);
   }
 
   function usable(control) {
-    return visible(control) && !control.matches(':disabled, [aria-disabled="true"], .disabled');
+    return visible(control) && !control.matches(':disabled, [disabled], [aria-disabled="true"], .disabled');
   }
 
   function workChoiceState(choice) {
@@ -1349,7 +1482,12 @@
   // getEditor(name) 会新建实例。读取时只使用页面已注册并属于该答题框的实例。
   function editorWindow(doc) {
     const view = doc.defaultView;
-    if (view.UE || typeof unsafeWindow === 'undefined') return view;
+    return view.UE ? view : pageWindow(doc);
+  }
+
+  function pageWindow(doc) {
+    const view = doc.defaultView;
+    if (typeof unsafeWindow === 'undefined') return view;
     const indices = [];
     for (let child = view; child !== window.top; child = child.parent) {
       const index = Array.prototype.indexOf.call(child.parent.frames, child);
@@ -1566,6 +1704,14 @@
       if (verificationVisible(current)) return false;
     }
     return true;
+  }
+
+  function examScope(doc) {
+    if (!EXAM_PATH.test(new URL(doc.URL).pathname)
+        || doc.getElementById('teacherBrowseMode')?.value === 'true') return null;
+    const form = doc.querySelector('form#submitTest, form[action*="reVersionSubmitTest"]');
+    const paper = doc.getElementById('fanyaMarking');
+    return paper && (doc.getElementById('examAnswerPage') || form) ? paper : form;
   }
 
   function findChapterWork(taskFrame, taskDocument) {
@@ -1826,7 +1972,7 @@
       const navigation = doc.querySelector('.nextDiv');
       const next = navigation && workControl(navigation, /^(?:下一题|下一页)$/, true);
       const view = doc.defaultView;
-      const nativeView = typeof view?.getTheNextQuestion === 'function' ? view : editorWindow(doc);
+      const nativeView = typeof view?.getTheNextQuestion === 'function' ? view : pageWindow(doc);
       if (!next && typeof nativeView?.getTheNextQuestion !== 'function') {
         setStatus(requestStatus, '本页已作答，等待学习通显示下一题入口。');
         return;
@@ -1871,19 +2017,20 @@
       inspectWorkSubmission(doc, state);
       return;
     }
-    const examForm = exam && doc.querySelector('form#submitTest');
-    if (exam && (!examForm || !doc.getElementById('examAnswerPage')
-        || doc.getElementById('teacherBrowseMode')?.value === 'true')) {
+    const paper = exam && examScope(doc);
+    if (exam && !paper) {
       setStatus(requestStatus, /^\/mooc2\/exam\/preview\/?$/i.test(path)
         ? '已进入学习通交卷预览。' : '等待学习通加载考试作答页。');
+      traceState('考试入口', '当前文档未找到原生考试作答区');
       return;
     }
     const offset = exam ? Number(doc.getElementById('start')?.value) || 0 : 0;
-    const scope = examForm || doc.querySelector('#RightCon') || doc;
+    const scope = paper || doc.querySelector('#RightCon') || doc;
     const groups = workGroups(scope);
     if (!groups.length) {
       if (exam) {
         setStatus(requestStatus, '等待考试题目和作答控件加载。');
+        waitForRecovery('考试作答区没有载入题目');
         return;
       }
       const startedAt = workStartedAt.get(doc);
@@ -1915,6 +2062,11 @@
     traceState('测验题目', `可见 ${groups.length}，可读 ${questions.length}，缺字 ${hiddenChars}，${fontNote}${reasons ? '；' + reasons : ''}`);
     if (!questions.length) {
       setStatus(requestStatus, `练习暂不能作答：${reasons}。${hidden.length ? fontNote : ''}`, '等待可读取的练习内容。');
+      if (!tableLoading && results.some(result => result.reason === 'editor')
+          && !groups.some(group => [...group.querySelectorAll('textarea, input[type="text"], [contenteditable="true"]')]
+            .some(control => (control.value ?? control.textContent).trim()))) {
+        waitForRecovery('答题编辑器没有完成初始化');
+      }
       return;
     }
     if (!state) {
@@ -1977,6 +2129,7 @@
 
     const key = GM_getValue(API_KEY, '');
     if (!key) { setStatus(requestStatus, '请先在助手面板里保存 DeepSeek API Key。'); return; }
+    if (balanceLow) { setStatus(requestStatus, 'DeepSeek 余额不足，等待设置中复查。'); return; }
     const selected = questions[index];
     const signature = JSON.stringify(selected.data);
     let attempt = state.attempts.get(keys[index]);
@@ -2002,6 +2155,7 @@
         throw new Error('模型选项无效或页面未接受所选选项');
       }
       attempt.expected = selected.type === 'text' ? selected.fields.map(workFieldText) : selected.choices.map(workChoiceState);
+      clearRecoveryAttempts();
       touchStall(course);
       setStatus(requestStatus, `${exam ? '试卷' : '练习'}第 ${questionNumber} 题已填写，等待页面复核。`,
         `本页已答 ${questions.filter(q => q.answered).length + 1}/${groups.length} 题`);
@@ -2034,25 +2188,103 @@
   }
 
   function inspectQuiz(quiz, currentCourse) {
-    const previous = currentCourse.quiz;
     const parsed = readVideoQuiz(quiz);
-    const submitQuiz = quizButton(quiz, '#videoquiz-submit');
-    traceState('视频弹题', `题型 ${parsed?.type ?? '未识别'}，可识别选项 ${parsed?.choices.length ?? 0}，提交按钮 ${submitQuiz ? '可用' : '不可用'}`);
-    if (previous?.element === quiz && previous.submitted && (!submitQuiz || previous.signature === parsed?.signature)) {
-      const next = quizButton(quiz, '#videoquiz-continue');
-      if (next && !submitQuiz && !previous.continued) {
-        previous.continued = true;
-        next.click();
+    let attempt = currentCourse.quiz;
+    if (attempt?.element !== quiz || (parsed && attempt.signature !== parsed.signature)) {
+      const rejected = currentCourse.quizRejections.get(parsed?.signature) ?? [];
+      attempt = { element: quiz, signature: parsed?.signature, rejected, phase: 'answer' };
+      currentCourse.quiz = attempt;
+    }
+    const submit = quizButton(quiz, 'submit');
+    const next = quizButton(quiz, 'continue');
+    const wrong = [...quiz.querySelectorAll('#spanNot, #spanNotBack, #spanNotBackPoint')].some(visible);
+    const success = quiz.querySelector('#spanHas');
+    const right = visible(success) && Boolean(success.textContent.trim());
+    const sending = visible(quiz.querySelector('#videoquiz-submitting'));
+    traceState('视频弹题', `选项 ${parsed?.choices.length ?? 0} 个，提交 ${submit ? '可用' : '不可用'}，${right ? '答对' : wrong ? '答错' : attempt.phase}`);
+    if (attempt.phase === 'continued' || sending) return;
+    if (next && (right || (!wrong && (!submit || attempt.phase === 'submitted')))) {
+      attempt.phase = 'continued';
+      next.click();
+      currentCourse.quizRejections.delete(attempt.signature);
+      setStatus(courseStatus, '弹题已完成，已点击继续学习。');
+      return;
+    }
+    if (attempt.phase === 'submitted') {
+      if (!wrong) {
+        waitForRecovery('播放器没有返回弹题提交结果');
+        return;
+      }
+      attempt.rejected.push(attempt.ids);
+      currentCourse.quizRejections.set(attempt.signature, attempt.rejected);
+      attempt.ids = null;
+      attempt.requestCount = 0;
+      attempt.retryAt = 0;
+      attempt.phase = 'answer';
+      setStatus(courseStatus, '上一组弹题答案未通过，正在重新选择。');
+    }
+    if (wrong && !submit) {
+      const retry = quizButton(quiz, 'retry')
+        || (visible(quiz.querySelector('#spanNotBack')) ? next : null);
+      if (retry && !attempt.retryControl) {
+        attempt.retryControl = retry;
+        retry.click();
       }
       return;
     }
-
-    if (!parsed || !submitQuiz || [...quiz.querySelectorAll('textarea, select, input[type="text"], [contenteditable="true"]')].some(visible)) {
-      setStatus(courseStatus, '当前弹题需要手动处理。');
+    attempt.retryControl = null;
+    if (!parsed || [...quiz.querySelectorAll('textarea, select, input[type="text"], [contenteditable="true"]')].some(visible)) {
+      setStatus(courseStatus, '等待播放器加载可读取的弹题。');
+      if (!tableLoading) waitForRecovery('播放器未提供可读取的弹题');
       return;
     }
-    if (parsed.choices.some(({ input }) => input.checked || input.matches(':disabled'))) {
-      setStatus(courseStatus, '发现已有选项或不可操作的控件，请核对后提交。');
+    if (attempt.phase === 'checking') {
+      const checked = parsed.choices.flatMap(({ input }, index) => input.checked ? [index + 1] : []);
+      if (JSON.stringify(checked) !== JSON.stringify(attempt.ids) || !submit) {
+        waitForRecovery('播放器没有确认所选答案或提交按钮尚不可用');
+        return;
+      }
+      attempt.phase = 'submitted';
+      setStatus(courseStatus, '已点击弹题提交，等待播放器反馈。');
+      submit.click();
+      return;
+    }
+    if (attempt.pending) return;
+    if (attempt.rejected.length >= 3) {
+      setStatus(courseStatus, '弹题连续未通过，等待核对答案。');
+      return;
+    }
+    if (wrong && !attempt.rejected.length) {
+      const checked = parsed.choices.flatMap(({ input }, index) => input.checked ? [index + 1] : []);
+      if (checked.length) {
+        attempt.rejected.push(checked);
+        currentCourse.quizRejections.set(attempt.signature, attempt.rejected);
+      }
+    }
+    if (attempt.keyRevision !== keyRevision) {
+      attempt.keyRevision = keyRevision;
+      attempt.requestCount = 0;
+      attempt.retryAt = 0;
+      attempt.error = '';
+      attempt.ids = null;
+    }
+    if (attempt.error) return;
+    if (attempt.ids) {
+      applyQuizAnswer(currentCourse, attempt, parsed);
+      return;
+    }
+    const checked = parsed.choices.flatMap(({ input }, index) => input.checked ? [index + 1] : []);
+    if (!wrong && !attempt.rejected.length && checked.length) {
+      attempt.ids = checked;
+      attempt.phase = 'checking';
+      scheduleInspection();
+      return;
+    }
+    const remaining = parsed.type === 'radio' ? parsed.data.options.filter(option =>
+      !attempt.rejected.some(([id]) => id === option.id)) : parsed.data.options;
+    if (remaining.length === 1) {
+      attempt.ids = [remaining[0].id];
+      applyQuizAnswer(currentCourse, attempt, parsed);
       return;
     }
     const key = GM_getValue(API_KEY, '');
@@ -2060,23 +2292,18 @@
       setStatus(courseStatus, '请先在助手面板里保存 DeepSeek API Key。');
       return;
     }
-
-    if (previous?.element === quiz && previous.signature === parsed.signature && previous.keyRevision === keyRevision) {
-      if (previous.result) applyQuizAnswer(currentCourse, previous, parsed, submitQuiz);
-      else if (previous.retryAt && Date.now() >= previous.retryAt) void requestQuizAnswer(currentCourse, previous, key);
+    if (balanceLow) {
+      setStatus(courseStatus, 'DeepSeek 余额不足，等待设置中复查。');
       return;
     }
-
-    const attempt = { element: quiz, signature: parsed.signature, keyRevision, requestCount: 0, retryAt: 0, result: null, submitted: false, continued: false };
-    currentCourse.quiz = attempt;
-    void requestQuizAnswer(currentCourse, attempt, key);
+    if (Date.now() >= attempt.retryAt) void requestQuizAnswer(currentCourse, attempt, parsed, remaining, key);
   }
 
   function isCurrentQuiz(currentCourse, attempt) {
     return isCurrentChapter(currentCourse) && currentCourse.quiz === attempt && attempt.keyRevision === keyRevision;
   }
 
-  async function requestQuizAnswer(currentCourse, attempt, key) {
+  async function requestQuizAnswer(currentCourse, attempt, parsed, remaining, key) {
     attempt.retryAt = claimAnswerRequest(Date.now());
     if (attempt.retryAt) {
       setStatus(courseStatus, '按设置等待下一次答题请求。');
@@ -2086,11 +2313,16 @@
     attempt.requestCount++;
     setStatus(courseStatus, '正在用 DeepSeek 解答视频弹题…');
     try {
-      const result = await askDeepSeek(attempt.signature, key, true);
-      if (isCurrentQuiz(currentCourse, attempt)) {
-        attempt.result = result;
-        scheduleInspection();
+      const prompt = attempt.rejected.length ? JSON.stringify({ ...parsed.data, options: remaining, rejectedOptionIds: attempt.rejected,
+        correction: '播放器已判定 rejectedOptionIds 中的组合错误。重新推理，使用剩余选项的原编号，返回不同的组合。' }) : attempt.signature;
+      const result = await askDeepSeek(prompt, key, true);
+      if (!isCurrentQuiz(currentCourse, attempt)) return;
+      const ids = modelChoices(result, parsed.type, parsed.choices.length)?.sort((a, b) => a - b);
+      if (!ids || ids.some(id => !remaining.some(option => option.id === id))
+          || attempt.rejected.some(rejected => JSON.stringify(ids) === JSON.stringify(rejected))) {
+        throw new Error('DeepSeek 未给出新的有效选项。');
       }
+      attempt.ids = ids;
     } catch (error) {
       if (!isCurrentQuiz(currentCourse, attempt)) return;
       const delay = retryDelay(error, attempt.requestCount);
@@ -2099,41 +2331,26 @@
         setStatus(courseStatus, `DeepSeek 暂时不可用，${Math.ceil(delay / 1000)} 秒后重试。`);
         return;
       }
+      attempt.error = error.message;
       setStatus(courseStatus, `视频弹题处理失败。${error.message}`);
-    } finally { attempt.pending = false; }
+    } finally {
+      attempt.pending = false;
+      scheduleInspection();
+    }
   }
 
-  function applyQuizAnswer(currentCourse, attempt, fresh, submitQuiz) {
+  function applyQuizAnswer(currentCourse, attempt, fresh) {
     const quiz = attempt.element;
-    const result = attempt.result;
-    attempt.result = null;
     const stillCurrent = () => isCurrentQuiz(currentCourse, attempt)
       && findQuiz(chapterDocuments(currentCourse.doc)) === quiz;
-    if (!stillCurrent()) return;
-    try {
-      const ids = modelChoices(result, fresh.type, fresh.choices.length);
-      if (!ids) {
-        setStatus(courseStatus, 'DeepSeek 未给出可用选项，请手动作答。');
-        return;
-      }
-
-      for (const id of ids) {
-        if (!stillCurrent()) return;
-        const { input, row } = fresh.choices[id - 1];
-        (visible(input) ? input : row).click();
-      }
-      if (!stillCurrent()) return;
-      if (quizButton(quiz, '#videoquiz-submit') !== submitQuiz || readVideoQuiz(quiz)?.signature !== attempt.signature
-          || fresh.choices.some(({ input }, index) => !input.isConnected || input.checked !== ids.includes(index + 1))) {
-        setStatus(courseStatus, '平台未接受选项或提交按钮不可用，请手动确认。');
-        return;
-      }
-      attempt.submitted = true;
-      setStatus(courseStatus, '已提交视频弹题，等待播放器反馈。');
-      submitQuiz.click();
-    } catch (error) {
-      if (stillCurrent()) setStatus(courseStatus, `视频弹题处理失败。${error instanceof SyntaxError ? '模型返回的格式不正确。' : error.message}`);
+    for (const [index, { input }] of fresh.choices.entries()) {
+      if (!stillCurrent() || !input.isConnected) return;
+      const wanted = attempt.ids.includes(index + 1);
+      if (input.checked !== wanted && !input.matches(':disabled') && (wanted || fresh.type === 'checkbox')) input.click();
     }
+    if (!stillCurrent()) return;
+    attempt.phase = 'checking';
+    scheduleInspection();
   }
 
   function nextChapterButton() {
@@ -2217,6 +2434,53 @@
     if (current) current.stallSince = Date.now();
   }
 
+  function waitForRecovery(reason) {
+    recoveryReason = reason;
+  }
+
+  function recoveryTaskKey() {
+    const params = new URLSearchParams(location.search);
+    return JSON.stringify([location.pathname, activeChapterKey, course?.tab ?? null,
+      params.get('start') ?? document.getElementById('start')?.value ?? null]);
+  }
+
+  function clearRecoveryAttempts() {
+    recoveryWait = null;
+    recoveryReason = '';
+    try {
+      if (JSON.parse(sessionStorage.getItem(recoveryStorageKey))?.key === recoveryTaskKey()) {
+        sessionStorage.removeItem(recoveryStorageKey);
+      }
+    } catch { /* 无法使用会话存储时保持原有等待行为。 */ }
+  }
+
+  function recoverIfStalled() {
+    if (!recoveryReason) { recoveryWait = null; return; }
+    if (recoveryNavigating) return;
+    const key = recoveryTaskKey();
+    if (recoveryWait?.key !== key || recoveryWait.reason !== recoveryReason) {
+      recoveryWait = { key, reason: recoveryReason, since: Date.now(), finished: false };
+    }
+    if (recoveryWait.finished || Date.now() - recoveryWait.since < recoveryDelay) return;
+    try {
+      const stored = JSON.parse(sessionStorage.getItem(recoveryStorageKey));
+      const used = stored?.key === key ? stored.count : 0;
+      if (used >= 2) {
+        recoveryWait.finished = true;
+        setStatus(courseStatus, '已尝试刷新两次，继续等待页面恢复。');
+        traceState('自动刷新', '当前任务已刷新两次，继续等待');
+        return;
+      }
+      sessionStorage.setItem(recoveryStorageKey, JSON.stringify({ key, count: used + 1 }));
+      recoveryNavigating = true;
+      setStatus(courseStatus, `${recoveryReason}，正在刷新页面（${used + 1}/2）。`);
+      location.reload();
+    } catch {
+      recoveryWait.finished = true;
+      traceState('自动刷新', '无法保存刷新次数，继续等待');
+    }
+  }
+
   function skipCurrentTask(current, tabs, activeTab) {
     current.skipped = true;
     current.stallSince = Date.now();
@@ -2270,10 +2534,20 @@
 
   function inspectPage() {
     refreshHome();
-    if (isChapter) { inspectChapter(); return; }
-    observeChapter([document]);
-    const url = location.href;
-    inspectWork(document, () => location.href === url);
+    recoveryReason = '';
+    try {
+      if (isChapter) {
+        inspectChapter();
+      } else {
+        const docs = isExam ? chapterDocuments(document) : [document];
+        observeChapter(docs);
+        const work = isExam ? docs.find(doc => examScope(doc)) ?? document : document;
+        const url = location.href;
+        inspectWork(work, () => location.href === url && (work === document || work.defaultView?.frameElement?.isConnected));
+      }
+    } finally {
+      recoverIfStalled();
+    }
   }
 
   function syncVideoMute(media) {
@@ -2297,6 +2571,11 @@
         const task = course?.activeTask;
         if (task?.media === media && !media.paused) {
           if (media.currentTime > task.playedUntil) {
+            task.lastProgressAt = Date.now();
+            if (media.currentTime - task.startTime > 10) {
+              task.startTime = media.currentTime;
+              clearRecoveryAttempts();
+            }
             task.playAttempts = 0;
             task.playBlocked = false;
             task.playRequested = false;
@@ -2494,6 +2773,7 @@
         const retry = error?.name === 'AbortError' && (isVideo || task.playAttempts < 3);
         task.playRequested = retry;
         task.playBlocked = !retry;
+        task.playError = error?.name;
         task.retryOnVisible = error?.name === 'NotAllowedError' && document.hidden;
         setStatus(courseStatus, retry ? '播放暂时中断，等待重试。' : '当前播放器未允许自动播放。');
         const errorName = ['NotAllowedError', 'NotSupportedError', 'AbortError'].includes(error?.name) ? error.name : '未知错误';
@@ -2531,7 +2811,7 @@
       const departing = course?.doc === chapterDocument && (course?.src !== frame?.src || course?.tab !== activeTab?.id) ? chapterDocument : undefined;
       course = {
         doc: chapterDocument, src: frame?.src, url: location.href, tab: activeTab?.id, departing, advancedAt: null,
-        skipped: false, stallKey: '', stallSince: Date.now(), pendingCount: -1,
+        skipped: false, stallKey: '', stallSince: Date.now(), pendingCount: -1, quizRejections: new Map(),
       };
       diagnosticStates.clear();
       chapterVideos.clear();
@@ -2545,6 +2825,7 @@
       const loading = chapterDocument && chapterDocument === course.departing ? '等待旧文档卸载'
         : chapterDocument?.readyState ?? '文档不可访问';
       traceState('课程容器', `主框架 ${frame ? '存在' : '未找到'}，${loading}`);
+      if (frame && document.readyState === 'complete') waitForRecovery('课程内容没有加载完成');
       return;
     }
     const players = documents.flatMap((doc) => [...doc.querySelectorAll('video, audio')]);
@@ -2562,7 +2843,8 @@
       touchStall(course);
     }
     // 任务点长时间没有进展就跳过，保证整门课能继续往下跑。
-    if (pending.length && taskStalled(course, activeTab)) {
+    const quiz = findQuiz(documents);
+    if (pending.length && !quiz && recoveryWait?.key !== recoveryTaskKey() && taskStalled(course, activeTab)) {
       const playing = players.some((media) => !media.paused && !media.ended);
       const busy = documents.some(doc => {
         const attempt = workStates.get(doc)?.attempt;
@@ -2575,7 +2857,6 @@
         return;
       }
     }
-    const quiz = findQuiz(documents);
     if (quiz) {
       inspectQuiz(quiz, course);
       return;
@@ -2583,6 +2864,7 @@
     const finishedQuiz = course.quiz;
     if (finishedQuiz) {
       course.quiz = null;
+      if (finishedQuiz.phase === 'continued') clearRecoveryAttempts();
       setStatus(courseStatus, '');
     }
     const active = course.activeTask;
@@ -2605,6 +2887,7 @@
     const taskFrames = pending[0].parentElement?.querySelectorAll('iframe');
     if (taskFrames?.length !== 1) {
       traceState('任务内容', `预期一个任务框架，实际 ${taskFrames?.length ?? 0}`);
+      if (!taskFrames?.length) waitForRecovery('课程任务没有载入内容');
       return;
     }
     const taskFrame = taskFrames[0];
@@ -2628,20 +2911,31 @@
     }
     if (workModule) {
       setStatus(courseStatus, '已识别章节测验，等待答题表单加载。');
+      waitForRecovery('章节测验没有载入答题表单');
       return;
     }
     const media = taskDocument?.querySelector('video, audio');
-    if (!media && taskDocument?.readyState === 'complete') setStatus(courseStatus, '当前任务没有可自动播放的媒体。');
+    if (!media && taskDocument?.readyState === 'complete') {
+      setStatus(courseStatus, '当前任务没有可自动播放的媒体。');
+      if (/\/ananas\/modules\/(?:video|audio)\//i.test(taskFrame.src)) waitForRecovery('课程播放器没有载入');
+    }
     if (!media || media.ended) return;
     watchCourseMedia(media);
     applyVideoRate(media);
     let task = course.activeTask;
     if (task?.media !== media || task.marker !== pending[0]) {
       task = { marker: pending[0], media, playRequested: media.paused, playPending: false, playBlocked: false,
-        playAttempts: 0, nextPlayAt: 0, playedUntil: media.currentTime };
+        playAttempts: 0, nextPlayAt: 0, playedUntil: media.currentTime, startTime: media.currentTime,
+        lastProgressAt: Date.now() };
       course.activeTask = task;
     }
-    if (finishedQuiz?.continued) task.playRequested = true;
+    if (finishedQuiz?.phase === 'continued') {
+      task.playRequested = true;
+      task.lastProgressAt = Date.now();
+    }
+    if (media.error || (task.playError !== 'NotAllowedError' && Date.now() - task.lastProgressAt >= 1000)) {
+      waitForRecovery('课程媒体没有继续播放');
+    }
     const isVideo = media.tagName === 'VIDEO';
     if (!media.paused || (!isVideo && !task.playRequested) || task.playPending || task.playBlocked || Date.now() < task.nextPlayAt) return;
     if (players.some((item) => item !== media && !item.paused && !item.ended)) return;
