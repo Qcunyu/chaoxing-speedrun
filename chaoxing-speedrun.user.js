@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.7.1
+// @version      1.7.2
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -23,16 +23,22 @@
 (() => {
   'use strict';
 
-  const isChapter = /\/mycourse\/studentstudy(?:\/|$)/i.test(location.pathname);
+  const CHAPTER_PATH = /^\/mycourse\/studentstudy\/?$/i;
+  const isChapter = CHAPTER_PATH.test(location.pathname);
   const EXAM_PATH = /^\/(?:exam-ans\/exam(?:\/|$)|exam\/test\/reVersionTestStartNew\/?$|mooc2\/exam\/preview\/?$)/i;
+  const EXAM_NOTES_PATH = /^\/(?:exam-ans\/)?exam\/test\/examcode\/examnotes\/?$/i;
   const WORK_PATH = /^\/(?:(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork|mooc(?:2)?-ans\/work\/doHomeWorkNew|(?:mooc(?:2)?-ans\/)?api\/work)\/?$/i;
   const WORK_MODULE_PATH = /^\/ananas\/modules\/work\/index\.html$/i;
   const STANDALONE_WORK_PATH = /^\/(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork\/?$/i;
   const WORK_QUESTIONS = '.TiMu, .questionLi';
   const CHOICE_ROWS = '.answerBg, [class*="before-after"], label:has(input:is([type="radio"],[type="checkbox"]))';
   const isWork = WORK_PATH.test(location.pathname);
-  const isExam = EXAM_PATH.test(location.pathname);
+  const isExam = isExamPage(location.pathname);
   if (window.top !== window || (!isChapter && !isWork && !isExam)) return;
+
+  function isExamPage(path) {
+    return EXAM_PATH.test(path) && !EXAM_NOTES_PATH.test(path);
+  }
 
   const API_KEY = 'deepseekApiKey';
   const PROJECT_URL = 'https://github.com/Qcunyu/chaoxing-speedrun';
@@ -858,8 +864,11 @@
   function workInlineText(node) {
     const stored = workStoredFormula(node);
     if (stored) return formatWorkFormula(stored);
+    // 新版考试的 MathJax SVG 在根数学节点保留整条 LaTeX。
+    const svgFormula = node.matches('mjx-container')
+      ? node.querySelector('svg [data-mml-node="math"][data-latex]')?.getAttribute('data-latex')?.trim() : '';
     const latex = node.getAttribute('data-latexstr')?.trim()
-      || node.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
+      || node.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim() || svgFormula;
     if (latex) {
       let text = latex;
       // 学习通的富文本编辑器会把 LaTeX 存成百分号编码。
@@ -1297,6 +1306,7 @@
   let inspectionQueued = false;
   const recoveryStorageKey = 'chaoxing-helper-recovery';
   const recoveryDelay = 5000;
+  let recoveryMarker;
   let recoveryReason = '';
   let recoveryWait;
   let recoveryNavigating = false;
@@ -1372,7 +1382,7 @@
   // 当前页面上的练习文档（章节页里可能在多层框架中），以及它的题目文本行。
   function answerRoute(doc) {
     const path = new URL(doc.URL).pathname;
-    return WORK_PATH.test(path) || EXAM_PATH.test(path);
+    return WORK_PATH.test(path) || isExamPage(path);
   }
 
   function currentWorkDocument() {
@@ -1400,7 +1410,7 @@
     const doc = scope.ownerDocument ?? scope;
     // 独立作业和章节测验有不同的题目容器，混扫会把列表外框也算成一道题。
     const path = new URL(doc.URL).pathname;
-    const preferred = STANDALONE_WORK_PATH.test(path) || EXAM_PATH.test(path) ? '.questionLi' : '.TiMu';
+    const preferred = STANDALONE_WORK_PATH.test(path) || isExamPage(path) ? '.questionLi' : '.TiMu';
     const primary = [...scope.querySelectorAll(preferred)].filter(visible);
     const selector = primary.length ? preferred : WORK_QUESTIONS;
     const groups = primary.length ? primary : [...scope.querySelectorAll(selector)].filter(visible);
@@ -1611,7 +1621,7 @@
   // 读取一道练习：能完整还原时返回 { question }，否则返回失败原因
   // （hidden 表示题干或选项被隐藏字体占用且未能还原，unreadable 表示结构无法识别）。
   function readWorkQuestion(group, session) {
-    const exam = EXAM_PATH.test(new URL(group.ownerDocument.URL).pathname);
+    const exam = isExamPage(new URL(group.ownerDocument.URL).pathname);
     const title = group.querySelector('.fontLabel') ?? group.querySelector('h3, .question-title');
     if (!title || !visible(title)) return { reason: 'unreadable', detail: '题干未显示' };
     const stem = secretElementText(title, session, true);
@@ -1707,7 +1717,7 @@
   }
 
   function examScope(doc) {
-    if (!EXAM_PATH.test(new URL(doc.URL).pathname)
+    if (!isExamPage(new URL(doc.URL).pathname)
         || doc.getElementById('teacherBrowseMode')?.value === 'true') return null;
     const form = doc.querySelector('form#submitTest, form[action*="reVersionSubmitTest"]');
     const paper = doc.getElementById('fanyaMarking');
@@ -1871,7 +1881,7 @@
   // 先用常见容器 class 找，再按"确认提交"这段文字向上找容器，最后排除一开始点的提交按钮。
   function findSubmitConfirm(doc, state) {
     if (Date.now() - (state.submittedAt ?? 0) > 20000) return null;
-    if (EXAM_PATH.test(new URL(doc.URL).pathname)) {
+    if (isExamPage(new URL(doc.URL).pathname)) {
       const dialog = doc.getElementById('submitConfirmPop');
       const prompt = dialog?.querySelector('.popWord')?.textContent.trim();
       const control = dialog?.querySelector('.confirm');
@@ -1929,7 +1939,7 @@
       }
       return;
     }
-    const exam = EXAM_PATH.test(new URL(doc.URL).pathname);
+    const exam = isExamPage(new URL(doc.URL).pathname);
     const confirm = findSubmitConfirm(doc, state);
     if (confirm && !state.confirmed) {
       state.confirmed = true;
@@ -2007,7 +2017,7 @@
   function inspectWork(doc, inCurrentPage) {
     if (doc.readyState === 'loading' || !inCurrentPage()) return;
     const path = new URL(doc.URL).pathname;
-    const exam = EXAM_PATH.test(path);
+    const exam = isExamPage(path);
     if (!workAllowed(doc)) {
       setStatus(requestStatus, '学习通正在验证，等待作答控件恢复。');
       return;
@@ -2030,7 +2040,6 @@
     if (!groups.length) {
       if (exam) {
         setStatus(requestStatus, '等待考试题目和作答控件加载。');
-        waitForRecovery('考试作答区没有载入题目');
         return;
       }
       const startedAt = workStartedAt.get(doc);
@@ -2062,7 +2071,7 @@
     traceState('测验题目', `可见 ${groups.length}，可读 ${questions.length}，缺字 ${hiddenChars}，${fontNote}${reasons ? '；' + reasons : ''}`);
     if (!questions.length) {
       setStatus(requestStatus, `练习暂不能作答：${reasons}。${hidden.length ? fontNote : ''}`, '等待可读取的练习内容。');
-      if (!tableLoading && results.some(result => result.reason === 'editor')
+      if (!exam && !tableLoading && results.some(result => result.reason === 'editor')
           && !groups.some(group => [...group.querySelectorAll('textarea, input[type="text"], [contenteditable="true"]')]
             .some(control => (control.value ?? control.textContent).trim()))) {
         waitForRecovery('答题编辑器没有完成初始化');
@@ -2435,31 +2444,38 @@
   }
 
   function waitForRecovery(reason) {
-    recoveryReason = reason;
+    if (recoveryMarker) recoveryReason = reason;
   }
 
-  function recoveryTaskKey() {
-    const params = new URLSearchParams(location.search);
-    return JSON.stringify([location.pathname, activeChapterKey, course?.tab ?? null,
-      params.get('start') ?? document.getElementById('start')?.value ?? null]);
+  function recoveryTaskKey(marker) {
+    const taskId = marker.parentElement?.querySelector('iframe[jobid]')?.getAttribute('jobid')
+      || [...marker.ownerDocument.querySelectorAll('.ans-job-icon')].indexOf(marker);
+    return JSON.stringify([activeChapterKey, course.tab ?? null, taskId]);
   }
 
-  function clearRecoveryAttempts() {
-    recoveryWait = null;
-    recoveryReason = '';
+  function clearRecoveryAttempts(marker = recoveryMarker) {
+    if (!isChapter || !marker) return;
+    const key = recoveryTaskKey(marker);
+    if (recoveryWait?.key === key) recoveryWait = null;
+    if (marker === recoveryMarker) recoveryReason = '';
     try {
-      if (JSON.parse(sessionStorage.getItem(recoveryStorageKey))?.key === recoveryTaskKey()) {
+      if (JSON.parse(sessionStorage.getItem(recoveryStorageKey))?.key === key) {
         sessionStorage.removeItem(recoveryStorageKey);
       }
     } catch { /* 无法使用会话存储时保持原有等待行为。 */ }
   }
 
   function recoverIfStalled() {
-    if (!recoveryReason) { recoveryWait = null; return; }
+    const marker = recoveryMarker;
+    if (!CHAPTER_PATH.test(location.pathname) || !recoveryReason || !visible(marker) || marker.closest('.ans-job-finished')
+        || course.advancedAt !== null || !isCurrentChapter(course)) {
+      recoveryWait = null;
+      return;
+    }
     if (recoveryNavigating) return;
-    const key = recoveryTaskKey();
-    if (recoveryWait?.key !== key || recoveryWait.reason !== recoveryReason) {
-      recoveryWait = { key, reason: recoveryReason, since: Date.now(), finished: false };
+    const key = recoveryTaskKey(marker);
+    if (recoveryWait?.key !== key || recoveryWait.marker !== marker || recoveryWait.reason !== recoveryReason) {
+      recoveryWait = { key, marker, reason: recoveryReason, since: Date.now(), finished: false };
     }
     if (recoveryWait.finished || Date.now() - recoveryWait.since < recoveryDelay) return;
     try {
@@ -2534,6 +2550,7 @@
 
   function inspectPage() {
     refreshHome();
+    recoveryMarker = null;
     recoveryReason = '';
     try {
       if (isChapter) {
@@ -2574,7 +2591,7 @@
             task.lastProgressAt = Date.now();
             if (media.currentTime - task.startTime > 10) {
               task.startTime = media.currentTime;
-              clearRecoveryAttempts();
+              clearRecoveryAttempts(task.marker);
             }
             task.playAttempts = 0;
             task.playBlocked = false;
@@ -2825,7 +2842,6 @@
       const loading = chapterDocument && chapterDocument === course.departing ? '等待旧文档卸载'
         : chapterDocument?.readyState ?? '文档不可访问';
       traceState('课程容器', `主框架 ${frame ? '存在' : '未找到'}，${loading}`);
-      if (frame && document.readyState === 'complete') waitForRecovery('课程内容没有加载完成');
       return;
     }
     const players = documents.flatMap((doc) => [...doc.querySelectorAll('video, audio')]);
@@ -2833,6 +2849,12 @@
     players.forEach(watchCourseMedia);
     const markers = documents.flatMap((doc) => [...doc.querySelectorAll('.ans-job-icon')]);
     const pending = markers.filter((marker) => !marker.closest('.ans-job-finished'));
+    if (visible(pending[0]) && !documents.some(doc => {
+      const path = new URL(doc.URL).pathname;
+      return EXAM_PATH.test(path) || EXAM_NOTES_PATH.test(path);
+    })) {
+      recoveryMarker = pending[0];
+    }
     const catalog = document.querySelector('.posCatalog_active');
     const remaining = catalog?.querySelector('.orangeNew')?.textContent.trim();
     const completed = Boolean(catalog?.querySelector('.icon_Completed'));
@@ -2844,7 +2866,7 @@
     }
     // 任务点长时间没有进展就跳过，保证整门课能继续往下跑。
     const quiz = findQuiz(documents);
-    if (pending.length && !quiz && recoveryWait?.key !== recoveryTaskKey() && taskStalled(course, activeTab)) {
+    if (pending.length && !quiz && recoveryWait?.marker !== pending[0] && taskStalled(course, activeTab)) {
       const playing = players.some((media) => !media.paused && !media.ended);
       const busy = documents.some(doc => {
         const attempt = workStates.get(doc)?.attempt;
