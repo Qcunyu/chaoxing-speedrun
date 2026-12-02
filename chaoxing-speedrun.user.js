@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.7.3
+// @version      1.7.4
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -30,6 +30,7 @@
   const WORK_PATH = /^\/(?:(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork|mooc(?:2)?-ans\/work\/doHomeWorkNew|(?:mooc(?:2)?-ans\/)?api\/work)\/?$/i;
   const WORK_MODULE_PATH = /^\/ananas\/modules\/work\/index\.html$/i;
   const HYPERLINK_PATH = /^\/ananas\/modules\/zt\/hyperlink\/index-pc\.html$/i;
+  const AUDIO_MODULE_PATH = /^\/ananas\/modules\/audio\/index\.html$/i;
   const STANDALONE_WORK_PATH = /^\/(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork\/?$/i;
   const WORK_QUESTIONS = '.TiMu, .questionLi';
   const CHOICE_ROWS = '.answerBg, [class*="before-after"], label:has(input:is([type="radio"],[type="checkbox"]))';
@@ -257,7 +258,7 @@
   const skipDelay = panel.querySelector('#skip-delay');
   const videoRate = panel.querySelector('#video-rate');
   const rateStatus = panel.querySelector('#rate-status');
-  const muteVideo = panel.querySelector('#mute-video');
+  const muteMedia = panel.querySelector('#mute-video');
   const panelBody = panel.querySelector('#panel-body');
   const collapse = panel.querySelector('#collapse');
   const tabs = [...panel.querySelectorAll('[role="tab"]')];
@@ -273,7 +274,7 @@
   answerDelay.value = String(GM_getValue('answerDelaySeconds', 0));
   skipDelay.value = String(GM_getValue('skipDelaySeconds', 90));
   videoRate.value = String(GM_getValue('videoRate', ''));
-  muteVideo.checked = GM_getValue('muteVideo', true);
+  muteMedia.checked = GM_getValue('muteVideo', true);
   edgeConfirmed.checked = GM_getValue('edgeSiteConfirmed', false);
   panel.querySelector('#edge-confirm').hidden = !isEdge;
 
@@ -1301,7 +1302,7 @@
 
   const observedMedia = new WeakSet();
   const forcedMutes = new WeakSet();
-  let chapterVideos = new Set();
+  let chapterMedia = new Set();
   let course;
   let observedDocuments = [];
   let inspectionQueued = false;
@@ -1317,11 +1318,11 @@
   const openedLinkTasks = new WeakSet();
   // 请求状态按文档、题目标识和实际题目内容隔离。
 
-  muteVideo.addEventListener('change', () => {
-    GM_setValue('muteVideo', muteVideo.checked);
-    chapterVideos.forEach(syncVideoMute);
+  muteMedia.addEventListener('change', () => {
+    GM_setValue('muteVideo', muteMedia.checked);
+    chapterMedia.forEach(syncMediaMute);
     const task = course?.activeTask;
-    if (muteVideo.checked && task?.playBlocked && task.media.tagName === 'VIDEO') {
+    if (muteMedia.checked && task?.playBlocked) {
       task.playBlocked = false;
       task.playAttempts = 0;
       task.playRequested = true;
@@ -2384,15 +2385,13 @@
       && frame?.contentDocument === current.doc && getLessonTabs().find(isActiveLessonTab)?.id === current.tab;
   }
 
-  function advanceFromLesson(current, tabs, active, unfinishedCount) {
+  function advanceFromLesson(current, tabs, active) {
     const activeIndex = tabs.indexOf(active);
     if (tabs.length > 1 && activeIndex < 0) {
       traceState('切换检查', `共 ${tabs.length} 个任务标签，未找到当前标签`);
       return;
     }
-    const unfinished = /^[1-9]\d*$/.test(unfinishedCount ?? '');
-    // 跳过过任务点后不再被"目录仍有待完成"卡住，继续往后走。
-    const nextTask = activeIndex >= 0 && (unfinished || current.skipped) ? tabs[activeIndex + 1] : null;
+    const nextTask = activeIndex >= 0 ? tabs[activeIndex + 1] : null;
     if (nextTask) {
       if (!usable(nextTask)) {
         traceState('切换检查', `任务标签 ${activeIndex + 2}/${tabs.length} 当前不可点击`);
@@ -2405,14 +2404,6 @@
       nextTask.click();
       return;
     }
-    if (unfinished && !current.skipped) {
-      traceState('切换检查', `目录仍有 ${unfinishedCount} 个待完成任务，暂不切章`);
-      setStatus(courseStatus, `本章还有 ${unfinishedCount} 个待完成任务点。`);
-      return;
-    }
-    if (unfinished && current.skipped) {
-      traceState('切换检查', `目录仍有 ${unfinishedCount} 个待完成任务，按跳过策略继续切章`);
-    }
     const next = nextChapterButton();
     if (!next) {
       const primary = document.getElementById('prevNextFocusNext');
@@ -2422,8 +2413,7 @@
       return;
     }
     current.advancedAt = Date.now();
-    current.skipped = false;
-    setStatus(courseStatus, '本章任务已完成，正在前往下一节。');
+    setStatus(courseStatus, '当前卡片处理完毕，正在打开下一节。');
     trace('导航', `点击原生下一节，控件 ${next.id === 'prevNextFocusNext' ? '#prevNextFocusNext' : '.nextChapter'}`);
     next.click();
   }
@@ -2500,7 +2490,6 @@
   }
 
   function skipCurrentTask(current, tabs, activeTab) {
-    current.skipped = true;
     current.stallSince = Date.now();
     const activeIndex = tabs.indexOf(activeTab);
     const nextTask = activeIndex >= 0 ? tabs[activeIndex + 1] : null;
@@ -2569,8 +2558,8 @@
     }
   }
 
-  function syncVideoMute(media) {
-    if (muteVideo.checked) {
+  function syncMediaMute(media) {
+    if (muteMedia.checked) {
       if (!media.muted) {
         forcedMutes.add(media);
         media.muted = true;
@@ -2584,7 +2573,7 @@
     if (!observedMedia.has(media)) {
       observedMedia.add(media);
       const onVolumeChange = () => {
-        if (media.isConnected && chapterVideos.has(media)) syncVideoMute(media);
+        if (media.isConnected && chapterMedia.has(media)) syncMediaMute(media);
       };
       const onProgress = () => {
         const task = course?.activeTask;
@@ -2623,7 +2612,54 @@
       media.addEventListener('loadedmetadata', scheduleInspection);
       media.addEventListener('ratechange', scheduleInspection);
     }
-    if (media.tagName === 'VIDEO') syncVideoMute(media);
+    syncMediaMute(media);
+  }
+
+  function seekAllowedAudioNearEnd(task, doc) {
+    const { media, marker } = task;
+    const target = media.duration - 5;
+    if (task.audioSeek || media.paused || media.seeking || !Number.isFinite(target) || target <= media.currentTime) return;
+
+    const player = pageWindow(doc)?.videojs?.getPlayer?.('audio');
+    const seekBar = player?.el?.()?.querySelector('.vjs-progress-control .vjs-progress-holder');
+    const fastForward = player?.options?.()?.plugins?.seekBarControl?.enableFastForward;
+    // 只读取播放器实际采用的权限。课程限制或控件状态不明时继续自然播放。
+    if ((fastForward !== 1 && fastForward !== true) || player.canDragSeekBar === false
+        || !usable(seekBar) || seekBar.closest('[aria-disabled="true"], .vjs-disabled, .sliderinactive')) return;
+    const condition = marker.parentElement?.querySelector('.task-condition')?.textContent?.replace(/\s+/g, '') ?? '';
+    const requirements = condition.replace(/(?:无|不限制)(?:最低)?(?:观看|播放|收听|学习)?时长(?:要求|限制)?/g, '');
+    if (/时长|听满|播满|听完|播完|至少|不少于|不低于|≥|>=|完整(?:播放|收听)|全部(?:播放|收听)|从头(?:播放|收听)|不(?:可|能|允许).{0,8}(?:快进|拖拽|拖动|跳播)/.test(requirements)) return;
+    const ranges = media.seekable;
+    if (!Array.from({ length: ranges.length }, (_, index) => index)
+      .some(index => ranges.start(index) <= target && ranges.end(index) >= target)) return;
+
+    task.audioSeek = { player, from: media.currentTime, restored: false };
+    try {
+      player.currentTime(target);
+      if (Math.abs(media.currentTime - target) > 1) task.audioSeek.restored = true;
+      else trace('音频播放', '播放器允许拖动，已跳至末尾前约 5 秒');
+    } catch {
+      task.audioSeek.restored = true;
+      traceState('音频播放', '播放器未接受跳播，继续自然播放');
+    }
+  }
+
+  function resumeUnconfirmedAudio(task) {
+    const seek = task.audioSeek;
+    if (!seek || seek.restored) return;
+    seek.endedAt ??= Date.now();
+    if (Date.now() - seek.endedAt < 5000) return;
+    seek.restored = true;
+    try {
+      seek.player.currentTime(seek.from);
+      task.playRequested = true;
+      task.lastProgressAt = Date.now();
+      touchStall(course);
+      setStatus(courseStatus, '学习通未确认跳播完成，已回到原位置继续播放。');
+      scheduleInspection();
+    } catch {
+      traceState('音频播放', '未能回到原进度，等待平台更新任务状态');
+    }
   }
 
   function writeVideoRate(media, rate) {
@@ -2862,10 +2898,10 @@
       const departing = course?.doc === chapterDocument && (course?.src !== frame?.src || course?.tab !== activeTab?.id) ? chapterDocument : undefined;
       course = {
         doc: chapterDocument, src: frame?.src, url: location.href, tab: activeTab?.id, departing, advancedAt: null,
-        skipped: false, stallKey: '', stallSince: Date.now(), pendingCount: -1, quizRejections: new Map(),
+        stallKey: '', stallSince: Date.now(), pendingCount: -1, quizRejections: new Map(),
       };
       diagnosticStates.clear();
-      chapterVideos.clear();
+      chapterMedia.clear();
       setStatus(rateStatus, '');
     }
     const documents = chapterDocuments(chapterDocument);
@@ -2879,7 +2915,7 @@
       return;
     }
     const players = documents.flatMap((doc) => [...doc.querySelectorAll('video, audio')]);
-    chapterVideos = new Set(players.filter((media) => media.tagName === 'VIDEO'));
+    chapterMedia = new Set(players);
     players.forEach(watchCourseMedia);
     const markers = documents.flatMap((doc) => [...doc.querySelectorAll('.ans-job-icon')]);
     const pending = markers.filter((marker) => !marker.closest('.ans-job-finished'));
@@ -2934,15 +2970,14 @@
         return;
       }
       if (!documents.every((doc) => doc.readyState === 'complete')) return;
-      const content = chapterDocument.querySelector('.wrap .ans-cc');
-      const completedCard = completed && Boolean(chapterDocument.querySelector('.ans-cc'));
-      // 图文卡片本身不计任务。目录的待完成数字属于整章，可以来自后面的任务卡片。
-      const hasNextCard = activeIndex >= 0 && activeIndex + 1 < tabs.length && /^[1-9]\d*$/.test(remaining ?? '');
-      const infoCard = hasNextCard && visible(content)
-        && !content.querySelector('.ans-attach-ct, iframe, video, audio, object, embed')
-        && (content.innerText.trim() || [...content.querySelectorAll('img')].some(visible));
-      if (markers.length || completedCard || infoCard) advanceFromLesson(course, tabs, activeTab, remaining);
-      else setStatus(courseStatus, '当前页面没有任务点，等待学习通确认本节完成。');
+      const content = chapterDocument.querySelector('.ans-cc');
+      // 已完成的讨论等嵌入内容也带 iframe，不能据此判断卡片仍有任务。
+      const confirmed = markers.length > 0 || Boolean(content?.querySelector('.ans-job-finished'));
+      const rendered = visible(content) && (content.innerText.trim() || [...content.querySelectorAll('img')].some(visible));
+      const loadingAttachment = [...(content ?? chapterDocument).querySelectorAll('.ans-attach-ct, iframe, video, audio, object, embed')]
+        .some(element => !element.closest('.ans-job-finished'));
+      if ((confirmed || rendered) && !loadingAttachment) advanceFromLesson(course, tabs, activeTab);
+      else setStatus(courseStatus, '等待学习通确认当前卡片的任务状态。');
       return;
     }
     const taskFrames = pending[0].parentElement?.querySelectorAll('iframe');
@@ -2985,7 +3020,12 @@
       setStatus(courseStatus, '当前任务没有可自动播放的媒体。');
       if (/\/ananas\/modules\/(?:video|audio)\//i.test(taskFrame.src)) waitForRecovery('课程播放器没有载入');
     }
-    if (!media || media.ended) return;
+    if (!media) return;
+    if (media.ended) {
+      const task = course.activeTask;
+      if (task?.media === media && task.marker === pending[0]) resumeUnconfirmedAudio(task);
+      return;
+    }
     watchCourseMedia(media);
     applyVideoRate(media);
     let task = course.activeTask;
@@ -2999,6 +3039,7 @@
       task.playRequested = true;
       task.lastProgressAt = Date.now();
     }
+    if (media.tagName === 'AUDIO' && AUDIO_MODULE_PATH.test(taskPath)) seekAllowedAudioNearEnd(task, taskDocument);
     if (media.error || (task.playError !== 'NotAllowedError' && Date.now() - task.lastProgressAt >= 1000)) {
       waitForRecovery('课程媒体没有继续播放');
     }
