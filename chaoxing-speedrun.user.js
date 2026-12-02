@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.7.2
+// @version      1.7.3
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -29,6 +29,7 @@
   const EXAM_NOTES_PATH = /^\/(?:exam-ans\/)?exam\/test\/examcode\/examnotes\/?$/i;
   const WORK_PATH = /^\/(?:(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork|mooc(?:2)?-ans\/work\/doHomeWorkNew|(?:mooc(?:2)?-ans\/)?api\/work)\/?$/i;
   const WORK_MODULE_PATH = /^\/ananas\/modules\/work\/index\.html$/i;
+  const HYPERLINK_PATH = /^\/ananas\/modules\/zt\/hyperlink\/index-pc\.html$/i;
   const STANDALONE_WORK_PATH = /^\/(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork\/?$/i;
   const WORK_QUESTIONS = '.TiMu, .questionLi';
   const CHOICE_ROWS = '.answerBg, [class*="before-after"], label:has(input:is([type="radio"],[type="checkbox"]))';
@@ -1313,6 +1314,7 @@
   const chapterObserver = new MutationObserver(scheduleInspection);
   const workStates = new WeakMap();
   const workStartedAt = new WeakMap();
+  const openedLinkTasks = new WeakSet();
   // 请求状态按文档、题目标识和实际题目内容隔离。
 
   muteVideo.addEventListener('change', () => {
@@ -2398,7 +2400,7 @@
         return;
       }
       current.advancedAt = Date.now();
-      setStatus(courseStatus, '当前任务点已完成，正在打开本章下一项。');
+      setStatus(courseStatus, '正在打开本章下一项。');
       trace('导航', `点击原生任务标签 ${activeIndex + 2}/${tabs.length}`);
       nextTask.click();
       return;
@@ -2755,6 +2757,38 @@
       ? `${name}已滚动到底部，等待学习通确认完成。` : `正在滚动到${name}底部。`);
   }
 
+  function inspectHyperlinkTask(marker, doc) {
+    if (openedLinkTasks.has(marker)) {
+      setStatus(courseStatus, '已点击链接，等待学习通确认任务完成。');
+      return;
+    }
+    const link = doc?.querySelector('a#hyperlink[href][target="_blank"]:not([download])');
+    if (doc?.readyState !== 'complete' || !usable(link) || !/^https?:$/.test(link.protocol)) {
+      setStatus(courseStatus, '等待学习通加载任务链接。');
+      return;
+    }
+    openedLinkTasks.add(marker);
+    touchStall(course);
+    trace('链接任务', '点击平台原生任务链接，等待平台更新完成状态');
+    if (typeof GM_openInTab !== 'function') {
+      link.click();
+      return;
+    }
+    // Edge 可能拦截自动点击触发的新标签。原生处理器仍负责记录任务，扩展只打开同一个跳转地址。
+    const openTab = (event) => {
+      if (event.defaultPrevented || !/^https?:$/.test(link.protocol)) return;
+      try {
+        GM_openInTab(link.href, { active: false, insert: true, setParent: true });
+        event.preventDefault();
+      } catch {
+        traceState('链接任务', '脚本管理器打开失败，交给页面原生跳转');
+      }
+    };
+    link.addEventListener('click', openTab, { once: true });
+    try { link.click(); }
+    finally { link.removeEventListener('click', openTab); }
+  }
+
   async function playCourseMedia(current, task) {
     const { media } = task;
     const isVideo = media.tagName === 'VIDEO';
@@ -2900,9 +2934,14 @@
         return;
       }
       if (!documents.every((doc) => doc.readyState === 'complete')) return;
-      // Completed learning-objective pages have text but no task markers.
-      const completedTextCard = completed && chapterDocument.querySelector('.ans-cc');
-      if (markers.length || completedTextCard) advanceFromLesson(course, tabs, activeTab, remaining);
+      const content = chapterDocument.querySelector('.wrap .ans-cc');
+      const completedCard = completed && Boolean(chapterDocument.querySelector('.ans-cc'));
+      // 图文卡片本身不计任务。目录的待完成数字属于整章，可以来自后面的任务卡片。
+      const hasNextCard = activeIndex >= 0 && activeIndex + 1 < tabs.length && /^[1-9]\d*$/.test(remaining ?? '');
+      const infoCard = hasNextCard && visible(content)
+        && !content.querySelector('.ans-attach-ct, iframe, video, audio, object, embed')
+        && (content.innerText.trim() || [...content.querySelectorAll('img')].some(visible));
+      if (markers.length || completedCard || infoCard) advanceFromLesson(course, tabs, activeTab, remaining);
       else setStatus(courseStatus, '当前页面没有任务点，等待学习通确认本节完成。');
       return;
     }
@@ -2915,6 +2954,11 @@
     const taskFrame = taskFrames[0];
     if (!visible(taskFrame)) return;
     const taskDocument = taskFrame?.contentDocument;
+    const taskPath = new URL(taskFrame.src || taskDocument?.URL || 'about:blank').pathname;
+    if (HYPERLINK_PATH.test(taskPath)) {
+      inspectHyperlinkTask(pending[0], taskDocument);
+      return;
+    }
     const material = taskFrame.matches('.insertdoc-online-pdf, .insertdoc-online-ppt')
       || /\/ananas\/modules\/(?:pdf|ppt|pptx|doc|docx)\//i.test(taskFrame.src);
     if (material) {
@@ -2923,7 +2967,7 @@
       return;
     }
     const workDoc = findChapterWork(taskFrame, taskDocument);
-    const workModule = WORK_MODULE_PATH.test(new URL(taskFrame.src || taskDocument?.URL || 'about:blank').pathname);
+    const workModule = WORK_MODULE_PATH.test(taskPath);
     if (workDoc) {
       setStatus(courseStatus, '当前任务是章节练习。');
       const current = course;
