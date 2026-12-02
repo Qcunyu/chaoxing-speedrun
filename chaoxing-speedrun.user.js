@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.7.4
+// @version      1.7.5
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -31,6 +31,8 @@
   const WORK_MODULE_PATH = /^\/ananas\/modules\/work\/index\.html$/i;
   const HYPERLINK_PATH = /^\/ananas\/modules\/zt\/hyperlink\/index-pc\.html$/i;
   const AUDIO_MODULE_PATH = /^\/ananas\/modules\/audio\/index\.html$/i;
+  const DISCUSSION_MODULE_PATH = /^\/ananas\/modules\/insertbbs\/index\.html$/i;
+  const DISCUSSION_CARD_PATH = /^\/mooc-ans\/bbscircle\/chapter\/?$/i;
   const STANDALONE_WORK_PATH = /^\/(?:mooc-ans\/)?mooc2(?:-ans)?\/work\/dowork\/?$/i;
   const WORK_QUESTIONS = '.TiMu, .questionLi';
   const CHOICE_ROWS = '.answerBg, [class*="before-after"], label:has(input:is([type="radio"],[type="checkbox"]))';
@@ -1316,6 +1318,7 @@
   const workStates = new WeakMap();
   const workStartedAt = new WeakMap();
   const openedLinkTasks = new WeakSet();
+  const openedDiscussionTasks = new WeakSet();
   // 请求状态按文档、题目标识和实际题目内容隔离。
 
   muteMedia.addEventListener('change', () => {
@@ -2367,8 +2370,9 @@
 
   function nextChapterButton() {
     const primary = document.getElementById('prevNextFocusNext');
-    if (primary) return usable(primary) ? primary : null;
-    return [...document.querySelectorAll('.nextChapter:is(a, button, [role="button"])')].find(usable);
+    if (visible(primary)) return usable(primary) ? primary : null;
+    return [...document.querySelectorAll('.nextChapter:is(a, button, [role="button"])')]
+      .find(control => !control.closest('.jobFinishTip, #jobFinishTip') && usable(control));
   }
 
   function getLessonTabs() {
@@ -2385,47 +2389,33 @@
       && frame?.contentDocument === current.doc && getLessonTabs().find(isActiveLessonTab)?.id === current.tab;
   }
 
-  function advanceFromLesson(current, tabs, active) {
+  function advanceFromLesson(current, tabs, active, skipped) {
+    if (current.navigation) return;
     const activeIndex = tabs.indexOf(active);
     if (tabs.length > 1 && activeIndex < 0) {
       traceState('切换检查', `共 ${tabs.length} 个任务标签，未找到当前标签`);
       return;
     }
     const nextTask = activeIndex >= 0 ? tabs[activeIndex + 1] : null;
-    if (nextTask) {
-      if (!usable(nextTask)) {
-        traceState('切换检查', `任务标签 ${activeIndex + 2}/${tabs.length} 当前不可点击`);
-        setStatus(courseStatus, '本章下一项暂不可用。');
-        return;
-      }
-      current.advancedAt = Date.now();
-      setStatus(courseStatus, '正在打开本章下一项。');
-      trace('导航', `点击原生任务标签 ${activeIndex + 2}/${tabs.length}`);
-      nextTask.click();
+    const target = nextTask ?? nextChapterButton();
+    if (!usable(target)) {
+      setStatus(courseStatus, nextTask ? '本章下一项暂不可用，等待学习通开放。' : '暂无可用的「下一节」按钮。');
       return;
     }
-    const next = nextChapterButton();
-    if (!next) {
-      const primary = document.getElementById('prevNextFocusNext');
-      const reason = primary ? visible(primary) ? '主按钮不可点击' : '主按钮隐藏' : '无可用主按钮或备用按钮';
-      traceState('切换检查', `下一节不可用，${reason}`);
-      setStatus(courseStatus, '本节已完成，暂无可用的「下一节」按钮。');
-      return;
-    }
-    current.advancedAt = Date.now();
-    setStatus(courseStatus, '当前卡片处理完毕，正在打开下一节。');
-    trace('导航', `点击原生下一节，控件 ${next.id === 'prevNextFocusNext' ? '#prevNextFocusNext' : '.nextChapter'}`);
-    next.click();
+    current.navigation = { chapter: !nextTask, since: Date.now() };
+    const destination = nextTask ? '本章下一项' : '下一节';
+    setStatus(courseStatus, skipped ? `当前卡片有任务超时，正在打开${destination}。` : `正在打开${destination}。`);
+    trace('导航', nextTask ? `点击原生任务标签 ${activeIndex + 2}/${tabs.length}` : '点击原生下一节');
+    target.click();
   }
 
   // 同一个任务点长时间没有进展就跳过，避免整门课停在一道做不出的题上。
-  function taskStalled(current, activeTab) {
+  function taskStalled(current, marker) {
     const seconds = skipDelaySeconds();
     if (!seconds) return false;
-    const key = activeTab?.id ?? location.href;
-    if (current.stallKey !== key) {
-      current.stallKey = key;
-      current.stallSince = Date.now();
+    if (current.stallMarker !== marker) {
+      current.stallMarker = marker;
+      touchStall(current);
       return false;
     }
     return Date.now() - current.stallSince >= seconds * 1000;
@@ -2460,7 +2450,7 @@
   function recoverIfStalled() {
     const marker = recoveryMarker;
     if (!CHAPTER_PATH.test(location.pathname) || !recoveryReason || !visible(marker) || marker.closest('.ans-job-finished')
-        || course.advancedAt !== null || !isCurrentChapter(course)) {
+        || course.navigation || !isCurrentChapter(course)) {
       recoveryWait = null;
       return;
     }
@@ -2487,23 +2477,6 @@
       recoveryWait.finished = true;
       traceState('自动刷新', '无法保存刷新次数，继续等待');
     }
-  }
-
-  function skipCurrentTask(current, tabs, activeTab) {
-    current.stallSince = Date.now();
-    const activeIndex = tabs.indexOf(activeTab);
-    const nextTask = activeIndex >= 0 ? tabs[activeIndex + 1] : null;
-    const target = nextTask && usable(nextTask) ? nextTask : nextChapterButton();
-    if (!target) {
-      trace('跳过任务', '没有可切换的下一个任务点或下一节');
-      setStatus(courseStatus, '当前任务没能完成，也找不到可切换的目标。');
-      return;
-    }
-    current.advancedAt = Date.now();
-    const label = target === nextTask ? `任务标签 ${activeIndex + 2}/${tabs.length}` : '下一节';
-    trace('跳过任务', `停留超过 ${skipDelaySeconds()} 秒仍未完成，切到${label}`);
-    setStatus(courseStatus, `当前任务卡住了，已跳过并切到${label}。`);
-    target.click();
   }
 
   // 页面隐藏后浏览器不再调度动画帧，DOM 和媒体事件仍从普通任务队列触发检查。
@@ -2825,6 +2798,58 @@
     finally { link.removeEventListener('click', openTab); }
   }
 
+  function inspectDiscussionTask(marker, taskDocument) {
+    const nested = taskDocument?.querySelector('iframe#frame_content');
+    const doc = nested?.contentDocument ?? taskDocument;
+    if (!doc || !DISCUSSION_CARD_PATH.test(new URL(doc.URL).pathname) || doc.readyState !== 'complete') {
+      setStatus(courseStatus, '正在等待学习通加载讨论卡片。');
+      return;
+    }
+    if (doc.getElementById('isFinished')?.value === 'true') {
+      setStatus(courseStatus, '等待学习通确认讨论任务完成。');
+      return;
+    }
+    if (openedDiscussionTasks.has(marker)) {
+      setStatus(courseStatus, '讨论需要参与，完成后关闭讨论标签页即可复查。');
+      return;
+    }
+    const control = doc.querySelector('#topicMainDiv.PublicCardBox[data][onclick="openTopicUrl()"]');
+    if (!usable(control)) {
+      setStatus(courseStatus, '已识别讨论任务，等待页面显示参与入口。');
+      return;
+    }
+    let target;
+    try { target = new URL(control.getAttribute('data'), doc.URL); }
+    catch { setStatus(courseStatus, '学习通尚未提供有效的讨论地址。'); return; }
+    const discussionSite = target.origin === 'https://groupweb.chaoxing.com'
+      && /^\/course\/topic\/v3\/bbs\/[a-z0-9_-]+\/[a-z0-9_-]+\/replysList\/?$/i.test(target.pathname);
+    const sameSite = target.origin === new URL(doc.URL).origin && /^\/mooc-ans\/bbscircle\//i.test(target.pathname);
+    if (!discussionSite && !sameSite) {
+      setStatus(courseStatus, '讨论任务需要在学习通页面中打开。');
+      return;
+    }
+    openedDiscussionTasks.add(marker);
+    touchStall(course);
+    if (typeof GM_openInTab === 'function') {
+      const current = course;
+      try {
+        const tab = GM_openInTab(target.href, { active: false, insert: true, setParent: true });
+        if (tab) tab.onclose = () => {
+          if (isCurrentChapter(current) && !current.navigation && marker.isConnected
+              && !marker.closest('.ans-job-finished') && doc.defaultView?.frameElement?.contentDocument === doc) {
+            doc.defaultView.location.reload();
+          }
+        };
+        setStatus(courseStatus, '讨论已在后台打开，请参与后关闭讨论标签页。');
+        return;
+      } catch {
+        traceState('讨论任务', '脚本管理器未能打开讨论，尝试使用平台入口');
+      }
+    }
+    control.click();
+    setStatus(courseStatus, '已点击讨论入口，等待学习通确认完成。');
+  }
+
   async function playCourseMedia(current, task) {
     const { media } = task;
     const isVideo = media.tagName === 'VIDEO';
@@ -2872,20 +2897,23 @@
     }
   }
 
-  // 学习通在还有任务点没做完时会拦一下："当前章节还有任务点未完成，是否去完成?"。
-  // 要全自动刷课就必须自己点掉它（选"下一节/下一章"那一侧）。
-  function dismissLeavePrompt() {
-    const blocks = [...document.querySelectorAll('[class*="pop" i], [class*="dialog" i], [class*="layer" i], .popDiv, .modal')]
-      .filter((element) => visible(element) && /是否去完成|还有任务点未完成|还没学完|未完成任务/.test(element.textContent ?? ''));
-    for (const block of blocks) {
-      const control = workControl(block, /^(?:下一节|下一章|下一页|继续学习|继续|确定|是)$/);
-      if (!control || control.matches('a[href="#"]')) continue;
-      trace('导航确认', '关闭"还有任务点未完成"提示，继续切章');
-      setStatus(courseStatus, '学习通提示还有任务点未完成，已选择继续下一节。');
-      control.click();
-      return true;
+  function handleLeavePrompt(current) {
+    const dialog = [...document.querySelectorAll('.jobFinishTip, #jobFinishTip')].find(visible);
+    if (!dialog) return false;
+    const navigation = current.navigation;
+    if (navigation?.chapter && current.skippedInChapter) {
+      const next = [...dialog.querySelectorAll('.nextChapter')].find(control => usable(control)
+        && /^(?:下一节|下一章)$/.test(control.innerText.trim()));
+      if (next && !navigation.confirmed) {
+        navigation.confirmed = true;
+        navigation.since = Date.now();
+        setStatus(courseStatus, '按任务超时设置，正在确认前往下一节。');
+        next.click();
+      }
+    } else {
+      setStatus(courseStatus, '学习通提示本章还有任务点未完成，等待处理。');
     }
-    return false;
+    return true;
   }
 
   function inspectChapter() {
@@ -2894,11 +2922,14 @@
     const chapterDocument = frame?.contentDocument;
     const tabs = getLessonTabs();
     const activeTab = tabs.find(isActiveLessonTab);
-    if (course?.doc !== chapterDocument || course?.src !== frame?.src || course?.url !== location.href || course?.tab !== activeTab?.id) {
-      const departing = course?.doc === chapterDocument && (course?.src !== frame?.src || course?.tab !== activeTab?.id) ? chapterDocument : undefined;
+    const sameChapter = course?.chapterKey === activeChapterKey;
+    if (!sameChapter || course?.doc !== chapterDocument || course?.src !== frame?.src || course?.url !== location.href || course?.tab !== activeTab?.id) {
+      const departing = course?.doc === chapterDocument && (!sameChapter || course?.src !== frame?.src || course?.tab !== activeTab?.id
+        || course?.departing === chapterDocument) ? chapterDocument : undefined;
       course = {
-        doc: chapterDocument, src: frame?.src, url: location.href, tab: activeTab?.id, departing, advancedAt: null,
-        stallKey: '', stallSince: Date.now(), pendingCount: -1, quizRejections: new Map(),
+        doc: chapterDocument, src: frame?.src, url: location.href, tab: activeTab?.id, departing, chapterKey: activeChapterKey,
+        skippedInChapter: sameChapter && course.skippedInChapter, skippedTasks: new WeakSet(),
+        stallSince: Date.now(), pendingCount: -1, quizRejections: new Map(),
       };
       diagnosticStates.clear();
       chapterMedia.clear();
@@ -2907,7 +2938,13 @@
     const documents = chapterDocuments(chapterDocument);
     observeChapter(documents);
     if (documents.some(verificationVisible)) { setStatus(courseStatus, '当前任务正在进行学习通验证。'); return; }
-    if (dismissLeavePrompt()) return;
+    if (handleLeavePrompt(course)) return;
+    if (course.navigation) {
+      if (Date.now() - course.navigation.since >= 8000) {
+        setStatus(courseStatus, '学习通尚未切换页面，等待导航结果。');
+      }
+      return;
+    }
     if (!chapterDocument || chapterDocument === course.departing || chapterDocument.readyState !== 'complete') {
       const loading = chapterDocument && chapterDocument === course.departing ? '等待旧文档卸载'
         : chapterDocument?.readyState ?? '文档不可访问';
@@ -2919,11 +2956,12 @@
     players.forEach(watchCourseMedia);
     const markers = documents.flatMap((doc) => [...doc.querySelectorAll('.ans-job-icon')]);
     const pending = markers.filter((marker) => !marker.closest('.ans-job-finished'));
-    if (visible(pending[0]) && !documents.some(doc => {
+    const currentMarker = pending.find(marker => !course.skippedTasks.has(marker));
+    if (visible(currentMarker) && !documents.some(doc => {
       const path = new URL(doc.URL).pathname;
       return EXAM_PATH.test(path) || EXAM_NOTES_PATH.test(path);
     })) {
-      recoveryMarker = pending[0];
+      recoveryMarker = currentMarker;
     }
     const catalog = document.querySelector('.posCatalog_active');
     const remaining = catalog?.querySelector('.orangeNew')?.textContent.trim();
@@ -2936,7 +2974,7 @@
     }
     // 任务点长时间没有进展就跳过，保证整门课能继续往下跑。
     const quiz = findQuiz(documents);
-    if (pending.length && !quiz && recoveryWait?.marker !== pending[0] && taskStalled(course, activeTab)) {
+    if (currentMarker && !quiz && recoveryWait?.marker !== currentMarker && taskStalled(course, currentMarker)) {
       const playing = players.some((media) => !media.paused && !media.ended);
       const busy = documents.some(doc => {
         const attempt = workStates.get(doc)?.attempt;
@@ -2945,7 +2983,10 @@
         || (tableLoading && documents.some(doc => WORK_PATH.test(new URL(doc.URL).pathname)));
       if (playing || busy) touchStall(course);
       else {
-        skipCurrentTask(course, tabs, activeTab);
+        course.skippedTasks.add(currentMarker);
+        course.skippedInChapter = true;
+        trace('任务超时', `当前任务在 ${skipDelaySeconds()} 秒内没有进展，继续处理后续任务`);
+        scheduleInspection();
         return;
       }
     }
@@ -2964,23 +3005,20 @@
       course.activeTask = null;
       if (!active.media.paused && !active.media.ended) active.media.pause();
     }
-    if (!pending.length) {
-      if (course.advancedAt !== null) {
-        if (Date.now() - course.advancedAt >= 8000) traceState('导航反馈', '点击后 8 秒仍在同一任务文档');
-        return;
-      }
+    if (!currentMarker) {
       if (!documents.every((doc) => doc.readyState === 'complete')) return;
       const content = chapterDocument.querySelector('.ans-cc');
       // 已完成的讨论等嵌入内容也带 iframe，不能据此判断卡片仍有任务。
       const confirmed = markers.length > 0 || Boolean(content?.querySelector('.ans-job-finished'));
       const rendered = visible(content) && (content.innerText.trim() || [...content.querySelectorAll('img')].some(visible));
+      const skippedAttachments = new Set(pending.map(marker => marker.parentElement));
       const loadingAttachment = [...(content ?? chapterDocument).querySelectorAll('.ans-attach-ct, iframe, video, audio, object, embed')]
-        .some(element => !element.closest('.ans-job-finished'));
-      if ((confirmed || rendered) && !loadingAttachment) advanceFromLesson(course, tabs, activeTab);
+        .some(element => !element.closest('.ans-job-finished') && !skippedAttachments.has(element.closest('.ans-attach-ct')));
+      if ((confirmed || rendered) && !loadingAttachment) advanceFromLesson(course, tabs, activeTab, pending.length > 0);
       else setStatus(courseStatus, '等待学习通确认当前卡片的任务状态。');
       return;
     }
-    const taskFrames = pending[0].parentElement?.querySelectorAll('iframe');
+    const taskFrames = currentMarker.parentElement?.querySelectorAll('iframe');
     if (taskFrames?.length !== 1) {
       traceState('任务内容', `预期一个任务框架，实际 ${taskFrames?.length ?? 0}`);
       if (!taskFrames?.length) waitForRecovery('课程任务没有载入内容');
@@ -2990,8 +3028,12 @@
     if (!visible(taskFrame)) return;
     const taskDocument = taskFrame?.contentDocument;
     const taskPath = new URL(taskFrame.src || taskDocument?.URL || 'about:blank').pathname;
+    if (DISCUSSION_MODULE_PATH.test(taskPath) || DISCUSSION_CARD_PATH.test(taskPath)) {
+      inspectDiscussionTask(currentMarker, taskDocument);
+      return;
+    }
     if (HYPERLINK_PATH.test(taskPath)) {
-      inspectHyperlinkTask(pending[0], taskDocument);
+      inspectHyperlinkTask(currentMarker, taskDocument);
       return;
     }
     const material = taskFrame.matches('.insertdoc-online-pdf, .insertdoc-online-ppt')
@@ -3023,14 +3065,14 @@
     if (!media) return;
     if (media.ended) {
       const task = course.activeTask;
-      if (task?.media === media && task.marker === pending[0]) resumeUnconfirmedAudio(task);
+      if (task?.media === media && task.marker === currentMarker) resumeUnconfirmedAudio(task);
       return;
     }
     watchCourseMedia(media);
     applyVideoRate(media);
     let task = course.activeTask;
-    if (task?.media !== media || task.marker !== pending[0]) {
-      task = { marker: pending[0], media, playRequested: media.paused, playPending: false, playBlocked: false,
+    if (task?.media !== media || task.marker !== currentMarker) {
+      task = { marker: currentMarker, media, playRequested: media.paused, playPending: false, playBlocked: false,
         playAttempts: 0, nextPlayAt: 0, playedUntil: media.currentTime, startTime: media.currentTime,
         lastProgressAt: Date.now() };
       course.activeTask = task;
