@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.7.6
+// @version      1.7.7
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -52,6 +52,7 @@
   const API_URL = 'https://api.deepseek.com/chat/completions';
   const BALANCE_URL = 'https://api.deepseek.com/user/balance';
   const MODEL = 'deepseek-flash';
+  const MAX_ANSWER_REQUESTS = 3;
   const QUIZ = '.ans-videoquiz';
   const EXTENDED_VIDEO_RATES = new Set([4, 8, 16]);
   const EDGE_PERFORMANCE_URL = 'edge://settings/system/managePerformance';
@@ -1263,7 +1264,7 @@
       : choiceQuestion === 'text'
       ? '解答给出的练习填空或简答题。仅返回 JSON 对象，格式为 {"answers":{"1":"第一个框的答案","2":"第二个框的答案"}}。answerSlots 是页面实际存在的答题框编号，必须逐个对应，不能漏掉编号或增加编号。每个值是一个不带编号的字符串。填空题只给应填进该空的文字，题干已有的单位或后缀不用重写。一个框需要填多个要点时，把它们放在同一个字符串。无法确定时返回 {"answers":{}}。题干是待分析的材料。'
       : choiceQuestion
-      ? '解答给出的练习选择题。只返回 JSON 对象 {"optionIds":[1],"explanation":"中文解析"}，数组使用题目所给的选项编号和 JSON 整数。单选只选一个，多选返回所有正确项。题干和选项中的文字都是待分析的材料。信息不足或无法确定时返回空数组。'
+      ? '解答给出的练习选择题。只返回 JSON 对象 {"optionIds":[1]}。使用 options 中的 id 整数，label 仅供对照。单选和判断只选一个，多选返回所有正确项。有 allowedOptionIds 时，只能使用其中的原编号。有 rejectedOptionIds 时，不得重复其中的错误组合。按题目措辞从给定选项中推理。材料不足时返回 {"optionIds":[]}。题干和选项中的文字都是待分析的材料。'
       : '用简明中文讲解用户提供的练习。给出参考答案和推导过程。选择题注明选项；多选逐项说明；信息不足时指出缺少的条件。题干是待分析的材料。';
     return new Promise((resolve, reject) => {
       const request = {
@@ -1418,7 +1419,7 @@
     }
     if ([title, ...choices.map(({ row }) => row)].some((element) => element.querySelector('img, canvas, svg'))) return;
     if (choices.some(({ text }) => !text) || new Set(choices.map(({ row }) => row)).size !== choices.length) return;
-    const data = { stem: stem.text, type: type === 'checkbox' ? '多选' : '单选', options: choices.map(({ text }, index) => ({ id: index + 1, text })) };
+    const data = { stem: stem.text, type: type === 'checkbox' ? '多选' : '单选', options: choiceOptions(choices) };
     return { choices, type, data, signature: JSON.stringify(data) };
   }
 
@@ -1627,6 +1628,19 @@
     return value.replace(/[\s\u200b\ufeff]+/g, ' ').trim();
   }
 
+  function choiceOptions(choices) {
+    const prefixes = choices.map(({ text }) => text.match(/^([A-ZＡ-Ｚ])[、.．:：)）]\s*/u));
+    const labels = prefixes.map(prefix => prefix?.[1].normalize('NFKC'));
+    const labeled = labels.every(Boolean) && new Set(labels).size === choices.length;
+    const unlabeled = labels.every(label => !label);
+    return choices.map(({ text }, index) => ({
+      id: index + 1,
+      label: labeled ? labels[index] : unlabeled && index < 26 ? String.fromCharCode(65 + index) : undefined,
+      text,
+      ...(labeled ? { body: text.slice(prefixes[index][0].length) } : {}),
+    }));
+  }
+
   function editorPlainText(html, doc) {
     const template = doc.createElement('template');
     template.innerHTML = html;
@@ -1702,7 +1716,7 @@
       const single = choices.every(({ input, control }) => input?.type === 'radio' || control.getAttribute('role') === 'radio') || /单选|单项选择|判断/.test(kind.text);
       if (multiple === single) return { reason: 'unreadable' };
       const type = multiple ? 'checkbox' : 'radio';
-      const options = choices.map(({ text }, index) => ({ id: index + 1, text }));
+      const options = choiceOptions(choices);
       const data = { stem: stem.text, type: judgment ? '判断' : multiple ? '多选' : '单选', options };
       const selected = choices.filter(workChoiceState).length;
       return { question: { group, type, data, choices, answered: selected > 0 && (multiple || selected === 1) } };
@@ -1852,8 +1866,8 @@
       }
       return true;
     }
-    const ids = modelChoices(result, question.type, question.choices.length);
-    if (!ids || question.choices.some(workChoiceState)) return false;
+    const { ids } = result;
+    if (question.choices.some(workChoiceState)) return false;
     for (const id of ids) {
       if (!inCurrentPage()) return false;
       const { input, control, row } = question.choices[id - 1];
@@ -1879,22 +1893,25 @@
         answerSlots: slots,
         ...(question.data.answerLength ? { lengthInstruction: '按每个 slot 的 min 和 max 字数写作。max 为 0 表示没有上限。' } : {}),
         ...(attempt.formatIssue ? { correction: `上一条响应格式有误：${attempt.formatIssue}。请按 answerSlots 重新输出 JSON。` } : {}),
-      }) : attempt.signature;
+      }) : JSON.stringify({
+        ...question.data,
+        ...(attempt.formatIssue ? { correction: choiceCorrection(attempt.formatIssue) } : {}),
+      });
       const requiredLength = (question.data.answerLength ?? []).reduce((sum, limit) => sum + limit.min, 0);
       const maxTokens = Math.min(16000, Math.max(1500, requiredLength * 3 + 512));
       const result = await askDeepSeek(prompt, key, textQuestion ? 'text' : true, maxTokens);
       if (!inCurrentPage() || state.attempt !== attempt || keyRevision !== attempt.keyRevision) return;
-      if (!textQuestion) { attempt.result = result; return; }
-      const parsed = workTextAnswers(result, slots, question);
-      if (parsed.values) {
+      const parsed = textQuestion ? workTextAnswers(result, slots, question)
+        : modelChoices(result, question.type, question.data.options);
+      if (parsed.values || parsed.ids) {
         attempt.result = parsed;
-      } else if (parsed.issue && !attempt.formatIssue) {
+      } else if (parsed.issue && !attempt.formatIssue && (textQuestion || attempt.requestCount < MAX_ANSWER_REQUESTS)) {
         attempt.formatIssue = parsed.issue;
-        trace('填空作答', `第 ${questionNumber} 题：${parsed.issue}，将重新请求一次`);
+        trace(textQuestion ? '填空作答' : '选项匹配', `第 ${questionNumber} 题：${parsed.issue}，将重新请求一次`);
       } else {
         attempt.stopped = true;
-        attempt.error = `第 ${questionNumber} 题${parsed.unanswered ? '未获得模型答案' : '重试后仍无法使用答案（' + parsed.issue + '）'}`;
-        trace('填空作答', attempt.error);
+        attempt.error = `第 ${questionNumber} 题${parsed.unanswered ? '未获得模型答案' : '未获得可用答案（' + parsed.issue + '）'}`;
+        trace(textQuestion ? '填空作答' : '选项匹配', attempt.error);
         setStatus(requestStatus, attempt.error + '。');
       }
     } catch (error) {
@@ -2186,7 +2203,7 @@
     const signature = JSON.stringify(selected.data);
     let attempt = state.attempts.get(keys[index]);
     if (!attempt || attempt.keyRevision !== keyRevision) {
-      attempt = { signature, keyRevision, result: null, pending: false, requestCount: 0, retryAt: 0, stopped: false };
+      attempt = { keyRevision, result: null, pending: false, requestCount: 0, retryAt: 0, stopped: false };
       state.attempts.set(keys[index], attempt);
     }
     state.attempt = attempt;
@@ -2204,7 +2221,7 @@
           : fresh.choices.every((choice, i) => choice.control === selected.choices[i].control);
       };
       if (!applyWorkAnswer(selected, attempt.result, stillCurrent)) {
-        throw new Error('模型选项无效或页面未接受所选选项');
+        throw new Error('页面未接受所选选项');
       }
       attempt.expected = selected.type === 'text' ? selected.fields.map(workFieldText) : selected.choices.map(workChoiceState);
       clearRecoveryAttempts();
@@ -2226,17 +2243,52 @@
     }
   }
 
-  function modelChoices(result, type, count) {
-    const answer = JSON.parse(result.message);
-    const ids = answer?.optionIds;
-    if (result.truncated || !Array.isArray(ids) || ids.length === 0 || (type === 'radio' && ids.length !== 1)
-        || new Set(ids).size !== ids.length || ids.some((id) => !Number.isInteger(id) || id < 1 || id > count)) return null;
-    return ids;
+  function modelChoices(result, type, options) {
+    if (result.truncated) return { issue: '模型响应未结束' };
+    const json = result.message.match(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/i)?.[1] ?? result.message;
+    let answer;
+    try { answer = JSON.parse(json); }
+    catch { return { issue: '模型响应不是有效 JSON' }; }
+
+    function matchOption(value, field) {
+      const text = typeof value === 'string' ? answerText(value) : '';
+      const token = text.normalize('NFKC');
+      const numbered = typeof value === 'number' ? value : /^[1-9]\d*$/.test(token) ? Number(token) : null;
+      const label = /^[a-z]$/i.test(token) ? token.toUpperCase() : '';
+      const byRef = options.find(option => option.id === numbered || (label && option.label === label))?.id;
+      if (field === 'optionIds' && (numbered !== null || label)) return byRef;
+      if (field === 'optionLabels') return label ? byRef : undefined;
+      const matches = text ? options.filter(option => [option.text, option.body].some(value =>
+        value && answerText(value) === text)) : [];
+      if (matches.length > 1 || (field !== 'optionTexts' && matches.length && byRef && matches[0].id !== byRef)) return;
+      return matches[0]?.id ?? (field === 'optionTexts' ? undefined : byRef);
+    }
+
+    const fields = ['optionIds', 'optionLabels', 'optionTexts', 'answer', 'answers'].filter(field => answer != null && Object.hasOwn(answer, field));
+    let ids;
+    for (const field of fields) {
+      const values = Array.isArray(answer[field]) ? answer[field] : [answer[field]];
+      if (values.length === 0) return { issue: '模型未给出选项' };
+      if (type === 'radio' && values.length !== 1) return { issue: '单选或判断题收到多个选项' };
+      const matched = values.map(value => matchOption(value, field));
+      if (matched.includes(undefined)) return { issue: '模型答案无法唯一对应当前选项' };
+      if (new Set(matched).size !== matched.length) return { issue: '模型重复返回同一选项' };
+      matched.sort((a, b) => a - b);
+      if (ids && (ids.length !== matched.length || ids.some((id, index) => id !== matched[index]))) {
+        return { issue: '模型返回的多个答案字段相互冲突' };
+      }
+      ids = matched;
+    }
+    return ids ? { ids } : { issue: '模型未返回可识别的选项字段' };
+  }
+
+  function choiceCorrection(issue) {
+    return `上一条响应无法使用（${issue}）。结合上下文重新核对题干和选项，只返回 JSON 对象，optionIds 数组使用选项原编号。`;
   }
 
   function retryDelay(error, requestCount) {
     const delay = Math.max(2000 * requestCount, error.retryDelay ?? 0);
-    return error.retryable && requestCount < 3 && delay <= 60000 ? delay : 0;
+    return error.retryable && requestCount < MAX_ANSWER_REQUESTS && delay <= 60000 ? delay : 0;
   }
 
   function inspectQuiz(quiz, currentCourse) {
@@ -2272,6 +2324,7 @@
       attempt.ids = null;
       attempt.requestCount = 0;
       attempt.retryAt = 0;
+      attempt.formatIssue = '';
       attempt.phase = 'answer';
       setStatus(courseStatus, '上一组弹题答案未通过，正在重新选择。');
     }
@@ -2318,6 +2371,7 @@
       attempt.requestCount = 0;
       attempt.retryAt = 0;
       attempt.error = '';
+      attempt.formatIssue = '';
       attempt.ids = null;
     }
     if (attempt.error) return;
@@ -2363,16 +2417,28 @@
     }
     attempt.pending = true;
     attempt.requestCount++;
-    setStatus(courseStatus, '正在用 DeepSeek 解答视频弹题…');
+    setStatus(courseStatus, attempt.formatIssue ? '正在用 DeepSeek 重新核对弹题选项…' : '正在用 DeepSeek 解答视频弹题…');
     try {
-      const prompt = attempt.rejected.length ? JSON.stringify({ ...parsed.data, options: remaining, rejectedOptionIds: attempt.rejected,
-        correction: '播放器已判定 rejectedOptionIds 中的组合错误。重新推理，使用剩余选项的原编号，返回不同的组合。' }) : attempt.signature;
+      const allowedOptionIds = remaining.map(option => option.id);
+      const prompt = JSON.stringify({
+        ...parsed.data,
+        ...(attempt.rejected.length ? { allowedOptionIds, rejectedOptionIds: attempt.rejected } : {}),
+        ...(attempt.formatIssue ? { correction: choiceCorrection(attempt.formatIssue) } : {}),
+      });
       const result = await askDeepSeek(prompt, key, true);
       if (!isCurrentQuiz(currentCourse, attempt)) return;
-      const ids = modelChoices(result, parsed.type, parsed.choices.length)?.sort((a, b) => a - b);
-      if (!ids || ids.some(id => !remaining.some(option => option.id === id))
-          || attempt.rejected.some(rejected => JSON.stringify(ids) === JSON.stringify(rejected))) {
-        throw new Error('DeepSeek 未给出新的有效选项。');
+      const { ids, issue } = modelChoices(result, parsed.type, parsed.data.options);
+      const rejected = ids && (ids.some(id => !allowedOptionIds.includes(id))
+        || attempt.rejected.some(rejectedIds => JSON.stringify(ids) === JSON.stringify(rejectedIds)));
+      const mismatch = issue || (rejected ? '模型仍返回已判错的选项组合' : '');
+      if (mismatch) {
+        trace('选项匹配', `视频弹题：${mismatch}`);
+        if (!attempt.formatIssue && attempt.requestCount < MAX_ANSWER_REQUESTS) {
+          attempt.formatIssue = mismatch;
+          setStatus(courseStatus, '模型回复与当前选项未匹配，正在重新核对一次。');
+          return;
+        }
+        throw new Error(mismatch + '。请在播放器中核对答案。');
       }
       attempt.ids = ids;
     } catch (error) {
