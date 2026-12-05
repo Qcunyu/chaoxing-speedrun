@@ -77,6 +77,10 @@
 node --check chaoxing-speedrun.user.js
 ```
 
+## 发布工具
+
+维护者可使用 [双平台发布工具](tools/README.md) 验收 GitHub 与 ScriptCat 的版本和安装文件，或发布已经过测试的正式版本。
+
 ## 许可
 
 本项目采用 [MIT 许可证](LICENSE)。学习通隐藏字体的字形映射使用公开资源。[字形表](https://www.forestpolice.org/ttf/2.0/table.json)
