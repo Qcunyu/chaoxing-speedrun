@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.7.9
+// @version      1.7.10
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -244,7 +244,6 @@
           </div>
         </section>
         <section id="log-panel" role="tabpanel" aria-labelledby="log-tab" tabindex="0" hidden>
-          <label class="field">报告称呼（选填）<input id="report-alias" maxlength="18" placeholder="如「宿舍电脑」，文件名另含设备编号"></label>
           <div class="log-actions"><button id="export-log" type="button">导出日志</button><button id="export-html" type="button">导出当前前端</button><button id="export-zip" type="button">打包报告压缩包</button></div>
           <output id="export-status" aria-live="polite">快照含当前页可见文字，分享前可先查看。</output>
           <details open><summary>运行记录</summary><ol id="activity" class="log" aria-label="运行记录"></ol></details>
@@ -370,13 +369,7 @@
     list.replaceChildren(...entries.reverse().map(logRow));
   }
 
-  const reportAlias = panel.querySelector('#report-alias');
   const exportButtons = [...panel.querySelectorAll('.log-actions button')];
-  reportAlias.value = GM_getValue('reportAlias', '');
-  reportAlias.addEventListener('change', () => GM_setValue('reportAlias', cleanAlias()));
-  function cleanAlias() {
-    return reportAlias.value.trim().replace(/[^\p{L}\p{N}_-]+/gu, '-').slice(0, 18).replace(/^-+|-+$/g, '');
-  }
 
   function safeReportText(value) {
     return String(value).replace(/\bsk-[a-z\d_-]{8,}/gi, '[密钥]')
@@ -392,10 +385,9 @@
       device = random().slice(0, 12);
       GM_setValue('reportDeviceId', device);
     }
-    const alias = cleanAlias();
     const now = new Date();
     const stamp = now.toISOString().replace(/[-:]/g, '').replace('.', '-');
-    return { now, device, suffix: [alias, device, 'v' + GM_info.script.version, stamp, random().slice(0, 8)].filter(Boolean).join('_') };
+    return { now, device, suffix: [device, 'v' + GM_info.script.version, stamp, random().slice(0, 8)].join('_') };
   }
 
   function exportLogText(report) {
@@ -1048,7 +1040,12 @@
 
   // 一次扫描内的解密上下文：共享字体、字典和文本缓存。
   function secretSession(doc) {
-    return { ...secretFace(doc), dict: secretDictionary(), cache: new Map() };
+    const info = secretFace(doc);
+    // 同一个课程模板也会给普通英文加 font-cxsecret 类。已注册的网页字体
+    // （包括未能解析的外链字体）仍需走字形识别，不能只检查是否有内嵌数据。
+    const plainFallback = !info.source && doc?.readyState === 'complete' && doc.fonts?.status === 'loaded'
+      && ![...doc.fonts].some(font => font.family.toLowerCase().includes(SECRET_FAMILY));
+    return { ...info, plainFallback, dict: secretDictionary(), cache: new Map() };
   }
 
   // 把一段页面文本还原成可读文本，无法识别的隐藏字符替换为占位符。
@@ -1270,7 +1267,11 @@
       if (node.nodeType === 3) {
         const raw = node.data;
         if (!encoded || !raw.trim()) { chunks.push(raw); return; }
-        if (!session?.face) { unknown++; chunks.push(SECRET_PLACEHOLDER); return; }
+        if (!session?.face) {
+          if (session?.plainFallback && !/[\p{Co}\uFFFD\p{Cn}]/u.test(raw)) chunks.push(raw);
+          else { unknown++; chunks.push(SECRET_PLACEHOLDER); }
+          return;
+        }
         const part = secretText(raw, session);
         unknown += part.unknown;
         total += part.total;
@@ -2928,6 +2929,13 @@
       setStatus(courseStatus, nextTask ? '本章下一项暂不可用，等待学习通开放。' : '暂无可用的「下一节」按钮。');
       return;
     }
+    const key = nextTask ? nextTask.id : 'next-chapter';
+    const attempts = current.lastNavigation?.key === key ? current.lastNavigation.attempts : 0;
+    if (attempts >= 2) {
+      setStatus(courseStatus, '下一项已点击两次，页面仍未切换。可点课程原生的下一项继续。');
+      return;
+    }
+    current.lastNavigation = { key, attempts: attempts + 1 };
     current.navigation = { chapter: !nextTask, since: Date.now() };
     const destination = nextTask ? '本章下一项' : '下一节';
     setStatus(courseStatus, skipped ? `当前卡片有任务超时，正在打开${destination}。` : `正在打开${destination}。`);
@@ -3701,10 +3709,9 @@
     if (documents.some(verificationVisible)) { setStatus(courseStatus, '当前任务正在进行学习通验证。'); return; }
     if (handleLeavePrompt(course)) return;
     if (course.navigation) {
-      if (Date.now() - course.navigation.since >= 8000) {
-        setStatus(courseStatus, '学习通尚未切换页面，等待导航结果。');
-      }
-      return;
+      if (Date.now() - course.navigation.since < 8000 || course.navigation.confirmed) return;
+      course.navigation = null;
+      trace('导航', '点击后仍在原卡片，重新核对任务状态和可用按钮');
     }
     if (!chapterDocument || chapterDocument === course.departing || chapterDocument.readyState !== 'complete') {
       const loading = chapterDocument && chapterDocument === course.departing ? '等待旧文档卸载'
@@ -3785,18 +3792,30 @@
       if (!active.media.paused && !active.media.ended) active.media.pause();
     }
     if (!currentMarker) {
-      if (!documents.every((doc) => doc.readyState === 'complete')) return;
       const content = chapterDocument.querySelector('.ans-cc');
-      // 已完成的讨论等嵌入内容也带 iframe，不能据此判断卡片仍有任务。
       const confirmed = markers.length > 0 || Boolean(content?.querySelector('.ans-job-finished'));
       const rendered = visible(content) && (content.innerText.trim() || [...content.querySelectorAll('img')].some(visible));
       const skippedAttachments = new Set(pending.map(marker => marker.parentElement));
+      // 任务点和目录同时确认完成时，旁边的资料下载框不再影响导航。
+      if (confirmed && !pending.length && completed) {
+        advanceFromLesson(course, tabs, activeTab, false);
+        return;
+      }
+      function ancillary(element) {
+        const attachment = element.closest('.ans-attach-ct');
+        return element.matches('iframe.downloadfile') ||
+          (attachment?.querySelector('iframe.downloadfile') && !attachment.querySelector('.ans-job-icon') &&
+            [...attachment.querySelectorAll('iframe')].every(frame => frame.matches('.downloadfile')));
+      }
+      if (documents.some(doc => doc.readyState !== 'complete' &&
+          !(doc.defaultView?.frameElement && ancillary(doc.defaultView.frameElement)))) return;
       const loadingAttachment = [...(content ?? chapterDocument).querySelectorAll('.ans-attach-ct, iframe, video, audio, object, embed')]
-        .some(element => !element.closest('.ans-job-finished') && !skippedAttachments.has(element.closest('.ans-attach-ct')));
+        .some(element => !element.closest('.ans-job-finished') && !skippedAttachments.has(element.closest('.ans-attach-ct')) && !ancillary(element));
       if ((confirmed || rendered) && !loadingAttachment) advanceFromLesson(course, tabs, activeTab, pending.length > 0);
       else setStatus(courseStatus, '等待学习通确认当前卡片的任务状态。');
       return;
     }
+    course.lastNavigation = null;
     const taskFrames = currentMarker.parentElement?.querySelectorAll('iframe');
     if (taskFrames?.length !== 1) {
       traceState('任务内容', `预期一个任务框架，实际 ${taskFrames?.length ?? 0}`);
