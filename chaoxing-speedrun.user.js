@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      1.7.11
+// @version      1.7.12
 // @description  打开学习通课程页即自动播放媒体、滚动资料、作答练习并自动切换任务点与章节。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -1175,7 +1175,7 @@
       throw new Error('浏览器无法读取此站点的题图像素');
     }
     return new Promise((resolve, reject) => GM_xmlhttpRequest({
-      method: 'GET', url: url.href, responseType: 'blob', anonymous: true, redirect: 'error', timeout: 10000,
+      method: 'GET', url: url.href, responseType: 'blob', anonymous: true, timeout: 10000,
       onload(r) {
         if (r.status !== 200) { reject(new Error(`题图服务器返回 HTTP ${r.status}`)); return; }
         const blob = r.response;
@@ -1184,7 +1184,7 @@
         }
         resolve(blob);
       },
-      onerror: () => reject(new Error('题图下载失败')),
+      onerror: r => reject(new Error(r?.status ? `扩展取图失败（HTTP ${r.status}）` : '扩展取图失败（未收到 HTTP 状态）')),
       onabort: () => reject(new Error('题图下载已取消')),
       ontimeout: () => reject(new Error('题图下载超时')),
     }));
@@ -1200,7 +1200,7 @@
     return rasterPixels(img, img.naturalWidth, img.naturalHeight);
   }
 
-  async function questionPixels({ node, source }) {
+  async function questionPixels({ node, source, label }) {
     if (node.localName === 'canvas') return rasterPixels(node, node.width, node.height);
     if (node.localName === 'img') {
       try { return await decodeQuestionImage(node); }
@@ -1221,13 +1221,21 @@
       blob = new Blob([new XMLSerializer().serializeToString(clone)], { type: 'image/svg+xml' });
     } else {
       const url = new URL(source);
-      if (url.protocol === 'https:' && !/(^|\.)chaoxing\.com$/i.test(url.hostname)) {
-        const copy = new Image();
-        copy.crossOrigin = 'anonymous';
-        copy.referrerPolicy = 'no-referrer';
-        copy.src = url.href;
-        try { return await decodeQuestionImage(copy); }
-        catch { throw new Error('图片站点未允许读取像素，或题图未能解码'); }
+      if (url.protocol !== 'https:' || url.username || url.password) throw new Error('不支持此题图地址');
+      // 原图通常未声明 crossorigin。用所在文档的图片加载器跟随 CDN 跳转，
+      // 由浏览器检查 CORS；不改变页面里正在显示的图片。
+      const copy = new node.ownerDocument.defaultView.Image();
+      copy.crossOrigin = 'anonymous';
+      copy.referrerPolicy = node.referrerPolicy;
+      copy.src = url.href;
+      try {
+        const pixels = await decodeQuestionImage(copy);
+        trace('题图读取', `${label} | ${url.hostname} | 浏览器跨域读取成功，${copy.naturalWidth}×${copy.naturalHeight}`);
+        return pixels;
+      } catch (error) {
+        const reason = `${url.hostname} 浏览器跨域读取失败（${error.name}）`;
+        if (!/(^|\.)chaoxing\.com$/i.test(url.hostname)) throw new Error(reason);
+        trace('题图读取', reason + '，改用扩展匿名取图');
       }
       blob = await courseImageBlob(url);
     }
