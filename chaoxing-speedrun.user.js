@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      2.0
+// @version      2.1
 // @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业，两个站点共用 DeepSeek 设置和自动提交开关。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -3188,6 +3188,7 @@
       doc.addEventListener('load', onFrameLoad, true);
       chapterObserver.observe(doc.body, {
         childList: true,
+        characterData: isAlpha,
         subtree: true,
         attributes: true,
         attributeFilter: ['class', 'style', 'hidden', 'src', 'aria-disabled', 'disabled'],
@@ -3198,6 +3199,99 @@
   // AlphaCoding 同一 URL 下用弹窗和答题卡切换题目。仅以当前弹窗里的题目与反馈为准。
   let alphaRun = null;
 
+  // 同源标签可以并行准备不同题目。选项和代码只留在作答页，标签间只交换进度和等待时间。
+  const alphaPeers = isAlpha && navigator.locks?.request && typeof BroadcastChannel === 'function'
+    ? new BroadcastChannel('chaoxing-helper-alpha-2') : null;
+  let alphaWaitUntil = 0;
+  let alphaWake;
+
+  function alphaDelayUntil(until) {
+    if (until <= alphaWaitUntil) return;
+    alphaWaitUntil = until;
+    clearTimeout(alphaWake);
+    alphaWake = setTimeout(scheduleInspection, Math.max(0, until - Date.now()));
+  }
+
+  if (alphaPeers) alphaPeers.onmessage = ({ data }) => {
+    const run = alphaRun;
+    if (!run || !data || run.closed || run.finished) return;
+    if (data.until > Date.now() && data.until <= Date.now() + 3600000) alphaDelayUntil(data.until);
+    if (data.path !== run.path || data.count !== run.count) return;
+    if (data.join) {
+      alphaPeers.postMessage({ path: run.path, count: run.count, passed: [...run.confirmed] });
+    } else if (Array.isArray(data.passed)) {
+      for (const n of data.passed) {
+        if (Number.isInteger(+n) && +n > 0 && +n <= run.count) run.peerPassed.add(String(n));
+      }
+      scheduleInspection();
+    }
+  };
+
+  function alphaShareWait(seconds) {
+    if (!alphaPeers || !seconds) return;
+    const until = Date.now() + seconds * 1000;
+    const last = GM_getValue('alphaSubmitWindow', null);
+    // 切题后按钮显示的是向上取整的剩余秒数，不能把同一次倒计时重新起算。
+    if (last?.until > Date.now() && last.until >= until - 1000) return;
+    GM_setValue('alphaSubmitWindow', { until, source: requestSession });
+    alphaPeers.postMessage({ until });
+  }
+
+  function releaseAlphaItem(item) {
+    if (!item) return;
+    item.releaseQuestion?.();
+    item.releaseQuestion = null;
+    item.releaseSubmit?.();
+  }
+
+  // 题号归属由浏览器原子分配。关闭标签后浏览器也会释放锁，不依赖定时心跳。
+  function alphaOwnQuestion(run, item) {
+    if (!alphaPeers || !autoSubmitEnabled() || item.releaseQuestion) return true;
+    if (item.claiming) return false;
+    item.claiming = true;
+    navigator.locks.request('alpha-question:' + run.path + ':' + item.number, { ifAvailable: true }, lock => {
+      item.claiming = false;
+      if (run !== alphaRun || run.item !== item || run.closed || run.finished || !item.root.isConnected) return;
+      if (!lock) {
+        run.occupied.set(item.number, Date.now() + 3000);
+        scheduleInspection();
+        return;
+      }
+      return new Promise(release => {
+        item.releaseQuestion = release;
+        scheduleInspection();
+      });
+    }).catch(error => {
+      run.error = `无法协调多个标签页（${error.name}），已暂停。`;
+      scheduleInspection();
+    });
+    return false;
+  }
+
+  // 排队时不保存点击动作。取得提交权后从当前 DOM 重新检查题号、选项、开关和按钮。
+  function alphaSubmitTurn(run, item) {
+    if (!alphaPeers || item.hasTurn) return true;
+    if (item.queued) return false;
+    item.queued = true;
+    navigator.locks.request('alpha-submit', () => {
+      if (run !== alphaRun || run.item !== item || run.closed || !item.root.isConnected || !autoSubmitEnabled()) return;
+      item.hasTurn = true;
+      return new Promise(resolve => {
+        const timer = setTimeout(() => item.releaseSubmit?.(), 60000);
+        item.releaseSubmit = () => {
+          clearTimeout(timer);
+          item.hasTurn = false;
+          item.releaseSubmit = null;
+          resolve();
+        };
+        scheduleInspection();
+      });
+    }).catch(error => {
+      run.error = `无法排队提交（${error.name}），已暂停。`;
+    }).finally(() => { item.queued = false; });
+    return false;
+  }
+
   function alphaStatus(message) {
     setStatus(requestStatus, message);
   }
@@ -3206,6 +3300,7 @@
     if (run.finished) return;
     if (run.dialog) {
       // 关闭作答窗口是明确的暂停操作。作业列表的进度要等窗口关闭才会更新。
+      releaseAlphaItem(run.item);
       run.closed = true;
       alphaStatus('已关闭答题卡，重新打开题目即可继续。');
       return;
@@ -3243,16 +3338,23 @@
 
   function alphaAdvance(run, buttons, index) {
     if (!autoSubmitEnabled()) { alphaStatus('已关闭自动提交，请手动切题。'); return; }
-    const remaining = buttons.filter(button => !button.classList.contains('status-pass'));
+    const remaining = buttons.filter(button => !button.classList.contains('status-pass')
+      && !run.peerPassed.has(button.textContent.trim()));
     if (!remaining.length) {
       alphaStatus(`答题卡已全部通过（${buttons.length}/${buttons.length}）。`);
       run.finished = true;
       if (run.submitted || run.opened) workControl(run.dialog.querySelector('.n-card-cover') ?? run.dialog, /^关闭$/)?.click();
       return;
     }
+    const available = button => !run.skipped.has(button.textContent.trim())
+      && !(run.occupied.get(button.textContent.trim()) > Date.now());
     const next = [...buttons.slice(index + 1), ...buttons.slice(0, index)].find(button =>
-      remaining.includes(button) && !run.skipped.has(button.textContent.trim()));
+      remaining.includes(button) && available(button));
     if (!next) {
+      if (remaining.some(b => !run.skipped.has(b.textContent.trim()))) {
+        alphaStatus('其他标签页正在处理剩余题目，等待判题。');
+        return;
+      }
       alphaStatus(`已通过 ${buttons.length - remaining.length}/${buttons.length}。待检查第 ${remaining.map(b => b.textContent.trim()).join('、')} 题，原因见日志。`);
       return;
     }
@@ -3266,8 +3368,14 @@
       return;
     }
     run.expandingNav = false;
-    if (run.moving === next) return;
-    run.moving = next;
+    if (run.moving?.target !== next) run.moving = { target: next, attempts: 0, retryAt: 0 };
+    if (Date.now() < run.moving.retryAt) return;
+    if (run.moving.attempts >= 2) {
+      alphaStatus('答题卡未响应切题操作，请检查页面。');
+      return;
+    }
+    run.moving.attempts++;
+    run.moving.retryAt = Date.now() + 2000;
     alphaStatus(`已通过 ${buttons.length - remaining.length}/${buttons.length}，正在打开第 ${next.textContent.trim()} 题。`);
     next.click();
   }
@@ -3422,15 +3530,62 @@
     void alphaRequest(run, item, question, key);
   }
 
+  function alphaSeconds(button) {
+    const label = button?.textContent.replace(/\s+/g, '') || '';
+    const seconds = label.match(/^提交[(（](\d+)(?:s|秒)[)）]$/i)?.[1];
+    return Number(seconds) || 0;
+  }
+
+  function alphaWaiting(item, seconds) {
+    const message = `第 ${item.number} 题已准备好，冷却结束后自动提交。`;
+    alphaStatus(message);
+    // 倒计时只在首页刷新，不每秒写一行历史和日志。
+    const status = `第 ${item.number} 题已准备好，${seconds} 秒后自动提交。`;
+    if (homeStatus.textContent !== status) homeStatus.textContent = status;
+  }
+
+  // 明确被限频时网站没有接收答案。保留写入结果，等倒计时结束后重试同一份答案。
+  // 普通网络超时不能证明提交失败，不能据此重新点击。
+  function alphaRateRejected(item, button, feedback) {
+    if (!item.pending || !/提交过于频繁|请等待提交倒计时|提交太频繁/.test(feedback)) return false;
+    if (!item.pending.checking && feedback === item.pending.feedback) return false;
+    item.pending = null;
+    item.rejections = (item.rejections || 0) + 1;
+    if (item.rejections >= MAX_ANSWER_REQUESTS) {
+      item.issue = '连续收到提交过频提示，已停止重试';
+      return true;
+    }
+    const seconds = alphaSeconds(button) || Number(feedback.match(/(\d+)\s*秒/)?.[1]) || 15;
+    alphaShareWait(seconds);
+    if (!alphaSeconds(button)) item.notBefore = Date.now() + seconds * 1000;
+    trace('AlphaCoding 提交', `第 ${item.number} 题收到提交过频提示，保留答案，等待 ${seconds} 秒`, 'WARN');
+    scheduleInspection();
+    return true;
+  }
+
   function alphaSubmit(run, item, button, feedback) {
     const label = `第 ${item.number} 题`;
     if (!autoSubmitEnabled()) { alphaStatus(label + ' 已填写，请检查后手动提交。'); return; }
-    if (!usable(button) || button.textContent.trim() !== '提交') {
+    if (item.pending || run !== alphaRun || run.item !== item || location.pathname !== run.path
+        || !item.root.contains(button) || run.dialog.querySelector('.exercise-nav-btn.current')?.textContent.trim() !== item.number) return;
+    const shared = alphaPeers && GM_getValue('alphaSubmitWindow', null);
+    if (shared && shared.source !== requestSession && shared.until > Date.now()) alphaDelayUntil(shared.until);
+    const seconds = alphaSeconds(button);
+    const remaining = Math.max(seconds, Math.ceil((Math.max(alphaWaitUntil, item.notBefore || 0) - Date.now()) / 1000));
+    if (!seconds && (!usable(button) || button.textContent.trim() !== '提交')) {
       alphaStatus(label + ' 已填写，等待平台允许提交。');
       return;
     }
+    // 答案就绪就按先后顺序排队，避免同一标签在倒计时结束时反复抢先提交。
+    item.ready = true;
+    const turn = alphaSubmitTurn(run, item);
+    if (remaining > 0) { alphaWaiting(item, remaining); return; }
+    if (!turn) {
+      if (item.queuedAt && Date.now() - item.queuedAt > 500) alphaStatus(label + ' 已填写，等待其他标签页提交完成。');
+      item.queuedAt ??= Date.now();
+      return;
+    }
     item.pending = { at: Date.now(), feedback };
-    item.submits++;
     run.submitted = true;
     button.click();
     scheduleInspection();
@@ -3467,6 +3622,7 @@
     }
     if (item.pending) {
       if (/正在检查/.test(feedback)) item.pending.checking = true;
+      if (alphaRateRejected(item, button, feedback)) return;
       const changed = item.pending.checking || feedback !== item.pending.feedback;
       const failed = /检查未通过|编译失败|编译错误|代码运行异常/.test(feedback)
         || (current.classList.contains('status-unPass') && status?.classList.contains('error-status'));
@@ -3506,11 +3662,12 @@
     const wrong = feedback.includes('作答错误');
     const button = item.root.querySelector('.controls button');
     const waiting = /检查中/.test(feedback);
-    const countdown = /提交\s*[(（]\d+s[)）]/.test(button?.textContent ?? '');
+    const countdown = alphaSeconds(button);
 
     if (item.pending) {
       // 第二次作答可能仍显示上一次的错误。等本次出现“检查中”再接受相同的判错结果。
       if (waiting) item.pending.checking = true;
+      if (alphaRateRejected(item, button, feedback)) return;
       const changed = item.pending.checking || feedback !== item.pending.feedback;
       if (wrong && changed) {
         item.wrong.push(item.answer);
@@ -3520,9 +3677,6 @@
         item.applied = false;
         item.pending = null;
         if (item.once || item.attempts >= MAX_ANSWER_REQUESTS) { item.issue = '已用完本题的作答机会'; return; }
-      } else if (changed && /过于频繁|请等待提交倒计时/.test(feedback) && item.submits < MAX_ANSWER_REQUESTS) {
-        item.pending = null;
-        item.retryAt = Date.now() + 1000;
       } else if (changed && feedback && !waiting && !/作答正确/.test(feedback)) {
         item.issue = '平台未接受本次提交，请查看页面反馈';
         return;
@@ -3533,7 +3687,7 @@
     }
     if (waiting || /作答正确/.test(feedback)) { alphaStatus(label + ' 等待答题卡更新。'); return; }
     if (run.busy || Date.now() < item.retryAt) return;
-    if (!button || !visible(button) || !/^提交(?:\s*[(（]\d+s[)）])?$/.test(button.textContent.trim())) {
+    if (!visible(button) || (!countdown && button.textContent.trim() !== '提交')) {
       alphaStatus(label + ' 等待显示提交按钮。');
       return;
     }
@@ -3574,7 +3728,9 @@
     if (dialogs.length > 1 || verificationVisible(document)) { alphaStatus('等待作答窗口就绪。'); return; }
     const dialog = dialogs[0];
     if (alphaRun?.path !== path || (dialog && (alphaRun.closed || (alphaRun.dialog && alphaRun.dialog !== dialog)))) {
-      alphaRun = { path, skipped: new Set(), revision: keyRevision };
+      releaseAlphaItem(alphaRun?.item);
+      alphaRun = { path, skipped: new Set(), revision: keyRevision,
+        occupied: new Map(), confirmed: new Set(), peerPassed: new Set() };
     }
     const run = alphaRun;
     if (!dialog) { alphaOpenTask(run); return; }
@@ -3594,18 +3750,32 @@
       alphaStatus(`等待第 ${number} 题加载。`);
       return;
     }
+    if (run.count !== buttons.length) {
+      run.count = buttons.length;
+      alphaPeers?.postMessage({ path, count: run.count, join: true });
+    }
     if (run.item?.root !== root) {
-      run.item = { number, root, attempts: 0, submits: 0, wrong: [], retryAt: 0 };
+      releaseAlphaItem(run.item);
+      run.item = { number, root, attempts: 0, wrong: [], retryAt: 0 };
       run.moving = null;
     }
     const item = run.item;
-    if (current.classList.contains('status-pass')) {
+    const seconds = alphaSeconds(root.querySelector('.controls button,.submit-btn button'));
+    if (seconds > (item.seconds || 0)) alphaShareWait(seconds);
+    item.seconds = seconds;
+    if (current.classList.contains('status-pass') || run.peerPassed.has(number)) {
+      if (current.classList.contains('status-pass') && !run.confirmed.has(number)) {
+        run.confirmed.add(number);
+        alphaPeers?.postMessage({ path, count: run.count, passed: [number] });
+      }
+      releaseAlphaItem(item);
       alphaAdvance(run, buttons, index);
       return;
     }
     if (run.revision !== keyRevision) { run.revision = keyRevision; run.error = null; }
     if (run.error) { alphaStatus(`第 ${number} 题暂停。${run.error}`); return; }
     if (item.issue) {
+      releaseAlphaItem(item);
       if (!run.skipped.has(number)) {
         trace('AlphaCoding 作答', `第 ${number} 题 · ${item.issue}`, 'WARN');
         run.skipped.add(number);
@@ -3615,6 +3785,8 @@
       return;
     }
     if (!current.matches('.status-unDo,.status-unPass')) { alphaStatus('等待答题卡确认当前状态。'); return; }
+    if (run.occupied.get(number) > Date.now()) { alphaAdvance(run, buttons, index); return; }
+    if (!alphaOwnQuestion(run, item)) return;
     if (root.querySelector('.exercise-attachments')) { item.issue = '题目另有附件，无法确认材料完整'; return; }
     if (root.matches('.programming-exercise')) {
       try { alphaProgram(run, item, current); }
@@ -3641,6 +3813,7 @@
     if (isAlpha) {
       if (!ALPHA_TASK_PATH.test(location.pathname)) {
         if (!host.hidden) host.hidden = true;
+        releaseAlphaItem(alphaRun?.item);
         alphaRun = null;
         observeChapter([]);
         return;
@@ -3662,7 +3835,12 @@
     refreshHome();
     if (isAlpha) {
       observeChapter([document]);
-      inspectAlpha();
+      if (alphaRun?.item) alphaRun.item.ready = false;
+      try { inspectAlpha(); }
+      finally {
+        const item = alphaRun?.item;
+        if (item && !item.pending && !item.ready) item.releaseSubmit?.();
+      }
       return;
     }
     recoveryMarker = null;
@@ -4547,7 +4725,10 @@
   window.addEventListener('pageshow', scheduleInspection);
   const timer = window.setInterval(scheduleInspection, 1000);
   window.addEventListener('pagehide', (event) => {
+    releaseAlphaItem(alphaRun?.item);
     if (!event.persisted) {
+      alphaPeers?.close();
+      clearTimeout(alphaWake);
       window.clearInterval(timer);
       document.removeEventListener('load', onFrameLoad, true);
       observeChapter([]);
