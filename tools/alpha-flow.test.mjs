@@ -25,6 +25,7 @@ function scenario() {
   };
   const ctx = {
     Date: { now: () => ctx.time }, time: 10000, requestSession: 'page1',
+    alphaDelayUntil: until => { ctx.alphaWaitUntil = Math.max(ctx.alphaWaitUntil, until); },
     location: { pathname: run.path, reload: () => clicks.push('刷新') }, alphaRun: run, alphaWaitUntil: 0,
     ALPHA_RESUME: 'resume', sessionStorage: {
       setItem(k, v) { this[k] = v; }, getItem(k) { return this[k]; }, removeItem(k) { delete this[k]; },
@@ -217,4 +218,50 @@ test('existing implementations, broken markers and wrong class names cannot beco
     assert.equal(ctx.alphaProgramLayout(source, 'Demo.java'), null);
   }
   assert.equal(ctx.alphaProgramLayout('', 'Demo.txt'), null);
+});
+
+test('a program prepares immediately but respects the remaining observed time after reload', () => {
+  const { ctx, item, run, submit, clicks } = scenario();
+  ctx.alphaShareWait(15);
+  item.seconds = 15;
+  ctx.refreshAlphaNext(run, '2');
+  const saved = ctx.takeAlphaResume(run.path);
+  assert.equal(saved.waitUntil, ctx.time + 15000);
+  run.previousSession = saved.source;
+  run.programUntil = saved.waitUntil;
+  run.reloading = false;
+  ctx.requestSession = 'page2';
+  item.program = {};
+  ctx.time += 2000;
+  submit();
+  ctx.time += 10999;
+  submit();
+  assert.deepEqual(clicks, ['刷新']);
+  ctx.time = saved.waitUntil;
+  submit();
+  submit();
+  assert.deepEqual(clicks, ['刷新', '提交']);
+});
+
+test('Java stubs keep existing members and retries only replace the generated method bodies', () => {
+  const { ctx } = scenario();
+  let code = 'public class Example {\n private int n;\n public Example(int n) { /* init */ }\n' +
+    ' public int get() { }\n public String label() { return "{}"; }\n}';
+  const layout = ctx.alphaProgramLayout(code, 'Example.java');
+  assert.equal(layout.mode, 'methods');
+  assert.equal(layout.sections.length, 2);
+  const editor = {
+    posFromIndex: n => n, operation: op => op(), getValue: () => code,
+    replaceRange: (s, start, end) => { code = code.slice(0, start) + s + code.slice(end); },
+  };
+  const doc = { code, editor, sections: layout.sections };
+  doc.code = ctx.alphaWriteProgram(doc, ['this.n = 0;', 'return -1;']);
+  doc.code = ctx.alphaWriteProgram(doc, ['this.n = n;', 'return this.n;']);
+  assert.equal(doc.code, code);
+  assert.ok(code.includes('/* init */') && code.includes('this.n = n;') && code.includes('return this.n;'));
+  assert.ok(code.includes('return "{}";') && !code.includes('return -1;') && !code.includes('this.n = 0;'));
+  const fields = ctx.alphaProgramLayout('public class Example { private int n; private String name; }', 'Example.java');
+  assert.equal(fields.mode, 'classBody');
+  assert.equal(fields.sections[0].from, fields.sections[0].to);
+  assert.equal(ctx.alphaProgramLayout('class Example { void ready(){ if (ok()) {} } }', 'Example.java'), null);
 });

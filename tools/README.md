@@ -11,7 +11,7 @@ node tools/release.mjs verify
 node --test tools/release.test.mjs
 ~~~
 
-验收从已提交的 HEAD 读取脚本，因此 Git 的换行转换和未提交的编辑不会影响比对。输出分别说明代码检查、GitHub 发布和 ScriptCat 同步的结果。三处都应显示同一版本和 SHA-256。
+验收从已提交的 HEAD 读取脚本，因此 Git 的换行转换和未提交的编辑不会影响比对。输出分别说明代码检查、GitHub 发布和 ScriptCat 同步的结果。三处都应显示同一版本和 SHA-256。工具还会读取 ScriptCat 的 `.meta.js`，核对版本号、脚本身份、检查更新地址和下载地址。元数据仅含文件头，无需与完整安装文件比较哈希。
 
 ## 正式发布
 
@@ -24,13 +24,15 @@ node tools/release.mjs login
 node tools/release.mjs auth-check
 ~~~
 
-3. 指定这次实际要发布的版本。例如，正式版本确实为 1.7.2 时再使用下面的命令。
+3. 指定这次实际要发布的版本和更新日志。下面以 2.2 为例。
 
 ~~~sh
-node tools/release.mjs publish --version 1.7.2
+node tools/release.mjs publish --version 2.2 --changelog-file release.md
 ~~~
 
 GitHub 较旧时，工具通过现有的 Git 凭据普通推送 main。两端已经验收通过时，重复执行直接结束。ScriptCat 已收录的版本即使尚未公开，也会保留供核对。发布后用同一条公开安装路径验收。
+
+发布先核对远端 main 指向的提交号和该提交的 GitHub Raw 文件，再更新 ScriptCat。最后复查 main 的普通 Raw 链接。若分支链接仍命中旧缓存，待缓存更新后执行 `node tools/release.mjs verify` 即可，不要重复写入。
 
 新版本保留现有条目的站点说明、可编辑标签、分类和发布地址。用 `--changelog-file <文件>` 提交 UTF-8 更新日志，默认是「更新至」加版本号。已有的定时同步配置原样保留。
 

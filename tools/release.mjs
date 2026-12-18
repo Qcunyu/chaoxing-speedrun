@@ -17,6 +17,7 @@ const id = 9309;
 const scriptName = '学习通速通 · Chaoxing Any%';
 const namespace = 'chaoxing-deepseek-study-helper';
 const install = site + '/scripts/code/' + id + '/' + encodeURIComponent(scriptName) + '.user.js';
+const update = install.replace(/\.user\.js$/, '.meta.js');
 const apiPath = '/scripts/' + id;
 const connectionTimeout = 15_000;
 const verifyDelays = [0, 1_500, 3_000, 5_000, 7_500, 10_000];
@@ -57,7 +58,7 @@ export function readArtifact(bytes) {
   if (!header) throw new ReleaseError('文件缺少有效的用户脚本元数据。');
   const fields = new Map();
   for (const line of header.split(/\r?\n/)) {
-    const match = /^\s*\/\/\s*@(name|namespace|version)\s+(.+?)\s*$/.exec(line);
+    const match = /^\s*\/\/\s*@(name|namespace|version|updateURL|downloadURL)\s+(.+?)\s*$/.exec(line);
     if (!match) continue;
     const [, key, value] = match;
     if (fields.has(key)) throw new ReleaseError('用户脚本元数据重复声明 @' + key + '。');
@@ -68,7 +69,21 @@ export function readArtifact(bytes) {
   if (fields.get('name') !== scriptName || fields.get('namespace') !== namespace) {
     throw new ReleaseError('脚本名称或命名空间与现有条目不同，请核对分发身份。');
   }
-  return { version, code, sha: createHash('sha256').update(bytes).digest('hex') };
+  return { version, code, updateURL: fields.get('updateURL'), downloadURL: fields.get('downloadURL'),
+    sha: createHash('sha256').update(bytes).digest('hex') };
+}
+
+export function checkUpdateUrls(artifact) {
+  if (artifact.updateURL !== update || artifact.downloadURL !== install) {
+    throw new ReleaseError('油猴检查更新或下载地址与 ScriptCat 条目 9309 不一致。');
+  }
+}
+
+async function verifyUpdate(target) {
+  const meta = await readWithRetry(() => download(update, '油猴更新信息'));
+  if (meta.version !== target.version) throw new ReleaseError('油猴检查更新仍返回 ' + meta.version + '，请稍后重新验收。');
+  checkUpdateUrls(meta);
+  console.log('油猴更新信息 · 已通过 · ' + meta.version + ' · 检查和下载地址一致');
 }
 
 export function destinationState(target, published, label) {
@@ -347,6 +362,7 @@ async function run(args) {
 
   const commit = git(['rev-parse', 'HEAD'], '读取当前提交').toString().trim();
   const target = localArtifact(commit);
+  checkUpdateUrls(target);
   if (publish && target.version !== expected) throw new ReleaseError('--version 与已提交脚本的 @version 不符。');
   const changelog = notesPath ? await readFile(notesPath, 'utf8').then(text => text.trim()).catch(() => '') : '更新至 ' + target.version;
   if (!changelog) throw new ReleaseError('更新日志文件无法读取或内容为空。');
@@ -374,6 +390,7 @@ async function run(args) {
   for (const stage of stages) if (stage.error) throw stage.error;
   const [githubState, catState] = stages.map(stage => stage.state);
   if (githubState === 'equal' && catState === 'equal') {
+    await verifyUpdate(target);
     console.log('两端已提供相同版本的文件。无需重复发布。');
     return;
   }
@@ -385,15 +402,15 @@ async function run(args) {
   try {
     if (api) await checkSession(api);
     if (githubState === 'older') {
-      let pushError;
-      try { git(['push', 'origin', commit + ':refs/heads/main'], '推送 GitHub main'); }
-      catch (error) { pushError = error; }
-      if (!await waitForArtifact(readRaw, target, 'GitHub Raw')) {
-        if (pushError) throw pushError;
-        throw new ReleaseError('GitHub Raw 尚未返回待发布文件，暂未进入 ScriptCat 发布步骤。');
-      }
-      printStage('GitHub 发布', '已通过', target);
+      git(['push', 'origin', commit + ':refs/heads/main'], '推送 GitHub main');
     }
+    // 分支 Raw 可能还在缓存旧版。核对远端 main 的提交号及该提交的 Raw，再发布同一份文件。
+    const remote = git(['ls-remote', '--heads', 'origin', 'main'], '查询远端 main').toString().trim();
+    if (remote !== commit + '\trefs/heads/main') throw new ReleaseError('远端 main 与本地提交不一致，已停止发布。');
+    const pinned = raw.replace('/refs/heads/main/', '/' + commit + '/');
+    const source = await readWithRetry(() => download(pinned, 'GitHub 提交源码'));
+    if (destinationState(target, source, 'GitHub 提交源码') !== 'equal') throw new ReleaseError('GitHub 提交源码版本不符。');
+    printStage('GitHub main 提交', '已通过', source);
     if (api) {
       try {
         await submitScriptCat(api, target, changelog, readInstall);
@@ -403,10 +420,11 @@ async function run(args) {
       }
       printStage('ScriptCat 同步', '已通过', target);
     }
+    await verifyUpdate(target);
     const [finalRaw, finalInstall] = await Promise.all([readWithRetry(readRaw), readWithRetry(readInstall)]);
-    if (destinationState(target, finalRaw, 'GitHub 最终核对') !== 'equal'
-        || destinationState(target, finalInstall, 'ScriptCat 最终核对') !== 'equal') {
-      throw new ReleaseError('公开文件已变化，请重新核对双平台文件。');
+    if (destinationState(target, finalInstall, 'ScriptCat 最终核对') !== 'equal') throw new ReleaseError('ScriptCat 安装文件尚未通过最终校验。');
+    if (destinationState(target, finalRaw, 'GitHub 最终核对') !== 'equal') {
+      throw new ReleaseError('GitHub 提交与 ScriptCat 已核对，main 的 Raw 分支地址仍返回旧版，请稍后只运行 verify。');
     }
     console.log('双平台发布完成。');
   } finally { if (context) await context.close().catch(() => {}); }
