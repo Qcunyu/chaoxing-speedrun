@@ -2,12 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { createHash } from 'node:crypto';
 
 // 直接运行发布文件中的决策函数。控件、时钟及存储均为本地替身。
 const source = readFileSync(new URL('../chaoxing-speedrun.user.js', import.meta.url), 'utf8');
 const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaSubmit', 'alphaAdvance',
   'alphaMove', 'takeAlphaResume', 'refreshAlphaNext', 'alphaIncomplete', 'alphaRecheckProgram', 'alphaProgram',
-  'programSections', 'alphaProgramLayout', 'alphaWriteProgram']
+  'programSections', 'alphaProgramLayout', 'alphaWriteProgram', 'alphaEditKey', 'alphaRememberEdit', 'alphaRestoreEdit',
+  'appendAlphaSource', 'safeReportText', 'alphaProgramEditor']
   .map(name => {
     const start = source.indexOf('  function ' + name + '(');
     assert.ok(start >= 0, name);
@@ -31,7 +33,8 @@ function scenario() {
       setItem(k, v) { this[k] = v; }, getItem(k) { return this[k]; }, removeItem(k) { delete this[k]; },
     },
     MAX_ANSWER_REQUESTS: 3, alphaPeers: { postMessage() {} },
-    GM_setValue: (_, value) => { ctx.shared = value; }, GM_getValue: () => ctx.shared,
+    GM_setValue: (name, value) => { ctx[name] = value; }, GM_getValue: (name, fallback) => ctx[name] ?? fallback,
+    secretMd5: text => createHash('md5').update(text).digest('hex'),
     autoSubmitEnabled: () => ctx.auto, auto: true, usable: el => !el.disabled,
     alphaSubmitTurn: () => true, trace() {}, scheduleInspection() {}, alphaStatus() {}, alphaWaiting() {},
   };
@@ -93,7 +96,7 @@ test('seeing the same rounded seconds on a new question does not restart the clo
   ctx.alphaShareWait(15);
   ctx.time += 880;
   ctx.alphaShareWait(15);
-  assert.equal(ctx.shared.until, 25000);
+  assert.equal(ctx.alphaSubmitWindow.until, 25000);
 });
 
 test('skip passed and occupied questions, retry an unresponsive navigation only once', () => {
@@ -117,15 +120,23 @@ function nav(clicks, passed = []) {
   }));
 }
 
-test('only a confirmed submission with a countdown and another question refreshes once', () => {
+test('normal countdown advances in place, a stuck counter may refresh only once', () => {
   const { ctx, run, item, clicks } = scenario();
   const buttons = nav(clicks, ['1', '2']);
   item.pending = {};
   item.seconds = 15;
   ctx.alphaAdvance(run, buttons, 0);
-  assert.deepEqual(clicks, ['刷新']);
+  assert.deepEqual(clicks, ['3']);
+  item.countdownEnd = ctx.time + 15000;
+  ctx.time += 19999;
   assert.equal(ctx.refreshAlphaNext(run, '3'), false);
-  assert.equal(ctx.takeAlphaResume(run.path).number, '3');
+  ctx.time++;
+  assert.equal(ctx.refreshAlphaNext(run, '3'), true);
+  assert.equal(ctx.refreshAlphaNext(run, '3'), false);
+  const saved = ctx.takeAlphaResume(run.path);
+  assert.equal(saved.number, '3');
+  assert.equal(saved.refreshDisabled, true);
+  assert.deepEqual(clicks, ['3', '刷新']);
   assert.equal(ctx.takeAlphaResume(run.path), undefined);
 });
 
@@ -216,7 +227,8 @@ test('a resume marker never applies to another task, to manual mode, or after ex
   for (const change of ['path', 'manual', 'time']) {
     const { ctx, run, item } = scenario();
     item.seconds = 12;
-    ctx.refreshAlphaNext(run, '2');
+    item.countdownEnd = ctx.time - 5000;
+    assert.equal(ctx.refreshAlphaNext(run, '2'), true);
     if (change === 'manual') ctx.auto = false;
     if (change === 'time') ctx.time += 90001;
     const path = change === 'path' ? '/other' : run.path;
@@ -225,20 +237,34 @@ test('a resume marker never applies to another task, to manual mode, or after ex
   }
 });
 
-test('consecutive reloads keep the original tab identity even when the old timer was rounded', () => {
+test('a fresh choice button on the same tab cannot bypass the previous observed timer', () => {
   const { ctx, item, run, submit, clicks } = scenario();
   ctx.alphaShareWait(15);
-  run.previousSession = ctx.requestSession;
-  ctx.requestSession = 'page2';
-  ctx.time += 200;
-  ctx.alphaShareWait(15);
-  item.seconds = 15;
-  ctx.refreshAlphaNext(run, '3');
-  run.previousSession = ctx.takeAlphaResume(run.path).source;
-  ctx.requestSession = 'page3';
-  run.reloading = false;
+  ctx.alphaPeers = null;
+  run.submitUntil = 0; // 模拟刷新后新按钮已开放，仅剩跨页面记录
+  ctx.time += 1000;
   submit();
-  assert.deepEqual(clicks, ['刷新', '提交']);
+  ctx.time += 13999;
+  submit();
+  assert.deepEqual(clicks, []);
+  ctx.time++;
+  submit();
+  assert.deepEqual(clicks, ['提交']);
+  assert.ok(item.pending);
+});
+
+test('server warning of 14 seconds takes precedence over a shorter button countdown', () => {
+  const { ctx, item, button, submit, clicks } = scenario();
+  submit();
+  button.textContent = '提交 (7s)';
+  ctx.alphaRateRejected(item, button, '提交过于频繁或上一条提交仍在处理中，请稍后再提交（请14秒后重试）');
+  button.textContent = '提交';
+  ctx.time += 7000;
+  submit();
+  assert.deepEqual(clicks, ['提交']);
+  ctx.time += 7000;
+  submit();
+  assert.deepEqual(clicks, ['提交', '提交']);
 });
 
 test('a type heading alone cannot skip a question, and late items are revisited after other questions', () => {
@@ -292,11 +318,11 @@ test('a program prepares immediately but respects the remaining observed time af
   const { ctx, item, run, submit, clicks } = scenario();
   ctx.alphaShareWait(15);
   item.seconds = 15;
-  ctx.refreshAlphaNext(run, '2');
+  ctx.refreshAlphaNext(run, '2', true);
   const saved = ctx.takeAlphaResume(run.path);
   assert.equal(saved.waitUntil, ctx.time + 15000);
-  run.previousSession = saved.source;
-  run.programUntil = saved.waitUntil;
+  run.submitUntil = saved.waitUntil;
+  ctx.alphaSubmitWindow = null;
   run.reloading = false;
   ctx.requestSession = 'page2';
   item.program = {};
@@ -332,4 +358,64 @@ test('Java stubs keep existing members and retries only replace the generated me
   assert.equal(fields.mode, 'classBody');
   assert.equal(fields.sections[0].from, fields.sections[0].to);
   assert.equal(ctx.alphaProgramLayout('class Example { void ready(){ if (ok()) {} } }', 'Example.java'), null);
+});
+
+test('a comment after Scanner input marks a gap, existing logic and resources are retained', () => {
+  const { ctx } = scenario();
+  const prefix = 'import java.util.Scanner;\npublic class Program {\n  public static void main(String[] args) {\n' +
+    '    Scanner scanner = new Scanner(System.in);\n    int code = scanner.nextInt();\n';
+  const suffix = '    scanner.close();\n  }\n}';
+  for (const note of ['// 请在此处使用 switch 语句完成逻辑', '// TODO: add logic', '/* 请补全代码 */', '// write your code here']) {
+    const code = prefix + '    ' + note + '\n' + suffix;
+    const layout = ctx.alphaProgramLayout(code, 'Program.java');
+    assert.equal(layout?.mode, 'slots');
+    assert.equal(layout.sections.length, 1);
+    const at = layout.sections[0].from;
+    assert.equal(code.slice(at), suffix);
+    assert.equal(ctx.alphaProgramLayout(code.slice(0, at) + 'System.out.println(code);\n' + suffix, 'Program.java'), null);
+  }
+  assert.equal(ctx.alphaProgramLayout(prefix + '    String s="// TODO";\n' + suffix, 'Program.java'), null);
+  assert.equal(ctx.alphaProgramLayout(prefix + '    // 输入已读取\n' + suffix, 'Program.java'), null);
+});
+
+test('a retry after reload requires the identical file, code, task, number and statement', () => {
+  const { ctx, run, item } = scenario();
+  const data = { stem: 'private instruction', file: 'Test.java', mode: 'methods' };
+  const doc = { file: data.file, code: 'class Test { int get(){return 1;} }' };
+  item.expected = doc.code;
+  item.attempts = 1;
+  const from = doc.code.indexOf('return');
+  item.program = { data, sections: [{ from, to: from + 9 }] };
+  ctx.alphaRememberEdit(run, item);
+  const saved = ctx.alphaRestoreEdit(run, item, doc, data.stem);
+  assert.equal(saved.sections[0].from, from);
+  assert.doesNotMatch(JSON.stringify(ctx.alphaProgramEdits), /private instruction|Test\.java|return 1/);
+  assert.equal(ctx.alphaRestoreEdit(run, item, { ...doc, code: doc.code + ' ' }, data.stem), undefined);
+  assert.equal(ctx.alphaRestoreEdit(run, item, { ...doc, file: 'Other.java' }, data.stem), undefined);
+  assert.equal(ctx.alphaRestoreEdit(run, item, doc, 'other question'), undefined);
+  assert.equal(ctx.alphaRestoreEdit({ path: '/another' }, item, doc, data.stem), undefined);
+  assert.equal(ctx.alphaRestoreEdit(run, { number: '2' }, doc, data.stem), undefined);
+  ctx.time += 86400000;
+  assert.equal(ctx.alphaRestoreEdit(run, item, doc, data.stem), undefined);
+});
+
+test('export reads the full active document and masks credentials, even in read-only mode', () => {
+  const { ctx } = scenario();
+  const code = 'int n = 1;\n'.repeat(400) + 'String password = "secret with spaces";\n// sk-ABCDEFGH12345\n// final line';
+  const wrapper = { CodeMirror: { getValue: () => code, getOption: () => true } };
+  const tabs = ['Other.java', 'Program.java'].map((textContent, i) => ({ textContent, getAttribute: () => String(i === 1) }));
+  const pane = { querySelectorAll: sel => sel.includes('role') ? tabs : [wrapper] };
+  const root = { querySelector: () => pane, closest: () => ({ querySelector: () => ({ textContent: '4' }) }) };
+  ctx.visible = () => true;
+  ctx.document = { querySelectorAll: () => [root] };
+  const elements = [];
+  const snapshot = { createElement: tag => ({ tag, dataset: {} }), body: { append: el => elements.push(el) } };
+  assert.match(ctx.alphaProgramEditor(root).issue, /多个源文件/);
+  assert.match(ctx.appendAlphaSource(snapshot), /Program\.java/);
+  assert.equal(elements[1].dataset.alphaSource, 'Program.java');
+  assert.match(elements[1].textContent, /final line$/);
+  assert.doesNotMatch(elements[1].textContent, /secret with spaces|sk-ABCDEFGH/);
+  ctx.document.querySelectorAll = () => [];
+  assert.equal(ctx.appendAlphaSource(snapshot), '');
+  assert.equal(elements.length, 2);
 });
