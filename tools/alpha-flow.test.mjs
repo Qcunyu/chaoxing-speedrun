@@ -9,7 +9,8 @@ const source = readFileSync(new URL('../chaoxing-speedrun.user.js', import.meta.
 const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaSubmit', 'alphaAdvance',
   'alphaMove', 'takeAlphaResume', 'refreshAlphaNext', 'alphaIncomplete', 'alphaRecheckProgram', 'alphaProgram',
   'programSections', 'alphaInputGap', 'alphaProgramLayout', 'alphaWriteProgram', 'alphaEditKey', 'alphaRememberEdit', 'alphaRestoreEdit',
-  'alphaPreparedDraft',
+  'alphaPreparedDraft', 'alphaJavaParts', 'alphaJavaMask', 'alphaJavaScope', 'alphaJavaIssue',
+  'alphaMisplacedMembers', 'alphaApplyRepair', 'alphaHasJavaDeclaration',
   'appendAlphaSource', 'safeReportText', 'alphaProgramEditor']
   .map(name => {
     const start = source.indexOf('  function ' + name + '(');
@@ -359,6 +360,81 @@ test('Java stubs keep existing members and retries only replace the generated me
   assert.equal(fields.mode, 'classBody');
   assert.equal(fields.sections[0].from, fields.sections[0].to);
   assert.equal(ctx.alphaProgramLayout('class Example { void ready(){ if (ok()) {} } }', 'Example.java'), null);
+});
+
+test('class-level instructions select a member gap before a debug main, not the empty method', () => {
+  const { ctx } = scenario();
+  const head = 'public class Ledger {\n    //请在此处开始编写你的代码\n';
+  const main = '    public static void main(String[] args) {\n    }\n}';
+  const source = head + main;
+  const member = ctx.alphaProgramLayout(source, 'Ledger.java');
+  assert.equal(member.mode, 'classBody');
+  assert.equal(member.sections[0].from, head.length);
+  assert.equal(ctx.alphaJavaScope(source, member.sections[0]), 'class');
+  const plain = 'public class Ledger {\n' + main;
+  assert.equal(ctx.alphaProgramLayout(plain, 'Ledger.java', '完成 Ledger 的构造函数和属性').mode, 'classBody');
+  assert.equal(ctx.alphaProgramLayout(plain, 'Ledger.java', '输出格式：一个整数').mode, 'methods');
+  const field = plain.replace('    public static', '    private int n;\n    public static');
+  const tail = field.slice(0, -1) + '    // TODO\n}';
+  assert.equal(ctx.alphaProgramLayout(tail, 'Ledger.java').sections[0].from, tail.lastIndexOf('}'));
+  assert.equal(ctx.alphaProgramLayout(field, 'Ledger.java', '输入格式：一个整数').mode, 'methods');
+  const annotated = source.replace('    }', '        // TODO\n    }');
+  const body = ctx.alphaProgramLayout(annotated, 'Ledger.java');
+  assert.equal(ctx.alphaJavaScope(annotated, body.sections[0]), 'method');
+  const marked = source.replace('    }', '        // begin\n        // end\n    }');
+  const markedPlan = ctx.alphaProgramLayout(marked, 'Ledger.java');
+  assert.equal(markedPlan.mode, 'blocks');
+  assert.equal(ctx.alphaJavaScope(marked, markedPlan.sections[0]), 'method');
+  assert.equal(ctx.alphaProgramLayout(head + '    public int id() { return 0; }\n' + main, 'Ledger.java'), null);
+});
+
+test('Java slot validation keeps control flow, strings, loops and anonymous classes distinct from members', () => {
+  const { ctx } = scenario();
+  const issue = (scope, code) => ctx.alphaJavaIssue({
+    file: 'Ledger.java', mode: scope === 'class' ? 'classBody' : 'methods', scopes: [scope],
+  }, [code]);
+  for (const method of ['if (a) {} else if (b) { for (int i=0;i<2;i++) {} } else {}',
+    'String s="public int id; }"; /* { */ System.out.print(s);',
+    'Runnable r = new Runnable(){ public void run(){} };', 'try { f(); } catch (Exception e) {}']) {
+    assert.equal(issue('method', method), '', method);
+  }
+  for (const bad of ['public int id;', 'Ledger(int id) {}', 'String label() { return ""; }', 'return 1; }']) {
+    assert.ok(issue('method', bad), bad);
+  }
+  const members = 'private int n; public Ledger(int n){ this.n=n; } public int id(){ return n; }';
+  assert.equal(issue('class', members), '');
+  for (const bad of ['public class Ledger {}', 'public static void main(String[] args){}',
+    'public int n', 'if (ok) {}', 'public void outer(){ ' + members + ' }']) assert.ok(issue('class', bad), bad);
+});
+
+test('only a confirmed failed, unambiguous misplaced class body is moved once, preserving every declaration', () => {
+  const { ctx } = scenario();
+  const main = '    public static void main(String[] args) {';
+  const prefix = 'public class Ledger {\n    // TODO\n';
+  const members = '\n    public int n;\n    public Ledger(int n) { this.n=n; }\n' +
+    '    public String label() { /* } */ return "{" + n; }\n';
+  const source = prefix + main + members + '}\n}';
+  const plan = ctx.alphaProgramLayout(source, 'Ledger.java', '', true);
+  assert.ok(plan?.repair);
+  assert.equal(ctx.alphaProgramLayout(source, 'Ledger.java'), null);
+  for (const variant of [source.replace('// TODO', '// debug'), source.replace('Ledger(int', 'Other(int'),
+    source.replace('public int n;', 'int x=1; public int n;'), source.replace('public int n;', 'System.out.print(4);')]) {
+    assert.ok(!ctx.alphaProgramLayout(variant, 'Ledger.java', '', true)?.repair);
+  }
+  let current = source + ' ', writes = 0;
+  const editor = { getValue: () => current, getOption: () => false, operation: fn => fn(), posFromIndex: n => n,
+    replaceRange(text, from, to) { writes++; current = current.slice(0, from) + text + current.slice(to); } };
+  const doc = { code: source, editor, sections: plan.sections };
+  assert.equal(ctx.alphaApplyRepair(doc, plan), false);
+  assert.equal(writes, 0);
+  current = source;
+  assert.ok(ctx.alphaApplyRepair(doc, plan));
+  assert.equal(writes, 1);
+  assert.equal(current, prefix + members + main + '}\n}');
+  assert.equal(doc.code, current);
+  assert.equal(ctx.alphaProgramLayout(current, 'Ledger.java', '', true), null);
+  const retry = ctx.alphaWriteProgram(doc, ['public int id() { return 42; }']);
+  assert.ok(retry.includes(main + '}\n}') && !retry.includes('this.n='));
 });
 
 test('a comment after Scanner input marks a gap, existing logic and resources are retained', () => {
