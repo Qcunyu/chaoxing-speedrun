@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkUpdateUrls, compareVersions, destinationState, readArtifact, submitScriptCat, waitForArtifact } from './release.mjs';
+import { checkUpdateHeader, compareVersions, destinationState, readArtifact, submitScriptCat, waitForArtifact } from './release.mjs';
 
 const root = '/scripts/9309';
 const make = (version, body = '0;') => readArtifact(Buffer.from([
@@ -15,16 +15,15 @@ const older = make('1.7.1');
 const target = make('1.7.2');
 const missing = Object.assign(new Error('not found'), { status: 400, code: 101004 });
 
-test('update checks and downloads stay on the existing ScriptCat entry', () => {
-  const base = 'https://scriptcat.org/scripts/code/9309/' + encodeURIComponent('学习通速通 · Chaoxing Any%');
-  const code = make('2.2').code.replace('// ==/UserScript==',
-    '// @updateURL ' + base + '.meta.js\n// @downloadURL ' + base + '.user.js\n// ==/UserScript==');
-  const parse = data => readArtifact(Buffer.from(data));
-  checkUpdateUrls(parse(code));
-  assert.throws(() => checkUpdateUrls(parse(code.replace('.meta.js', '.user.js'))), /地址/);
-  assert.throws(() => checkUpdateUrls(parse(code.replace('9309', '9999'))), /地址/);
-  assert.throws(() => checkUpdateUrls(older), /地址/);
-  assert.throws(() => parse(code.replace('@version', '@updateURL none\n// @version')), /重复/);
+test('check the exact update header and reject directives stripped by ScriptCat', () => {
+  const script = make('2.2');
+  const meta = readArtifact(Buffer.from(script.code.split('\n0;')[0] + '\n'));
+  checkUpdateHeader(script, meta);
+  assert.throws(() => checkUpdateHeader(script, older), /不一致/);
+  assert.throws(() => checkUpdateHeader(script, script), /不一致/);
+  const changed = readArtifact(Buffer.from(script.code.replace('@version', '@downloadURL none\n// @version')));
+  assert.throws(() => checkUpdateHeader(changed, meta), /移除/);
+  assert.throws(() => readArtifact(Buffer.from(changed.code.replace('@version', '@downloadURL none\n// @version'))), /重复/);
 });
 
 test('validates identity, metadata and numeric version progression', () => {

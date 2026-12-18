@@ -73,17 +73,22 @@ export function readArtifact(bytes) {
     sha: createHash('sha256').update(bytes).digest('hex') };
 }
 
-export function checkUpdateUrls(artifact) {
-  if (artifact.updateURL !== update || artifact.downloadURL !== install) {
-    throw new ReleaseError('油猴检查更新或下载地址与 ScriptCat 条目 9309 不一致。');
+export function checkUpdateHeader(artifact, meta) {
+  if (artifact.updateURL || artifact.downloadURL) {
+    throw new ReleaseError('ScriptCat 会移除 @updateURL 和 @downloadURL，请使用配套的 .meta.js 文件。');
+  }
+  const end = '// ==/UserScript==';
+  if (meta.version !== artifact.version || meta.code.trimEnd() !== artifact.code.slice(0, artifact.code.indexOf(end) + end.length)) {
+    throw new ReleaseError('更新信息与完整脚本的文件头不一致，更新信息版本 ' + meta.version + '。');
   }
 }
 
-async function verifyUpdate(target) {
-  const meta = await readWithRetry(() => download(update, '油猴更新信息'));
-  if (meta.version !== target.version) throw new ReleaseError('油猴检查更新仍返回 ' + meta.version + '，请稍后重新验收。');
-  checkUpdateUrls(meta);
-  console.log('油猴更新信息 · 已通过 · ' + meta.version + ' · 检查和下载地址一致');
+async function verifyUpdate(target, github = raw) {
+  const [catMeta, gitMeta] = await Promise.all([update, github.replace(/\.user\.js$/, '.meta.js')]
+    .map(url => readWithRetry(() => download(url, '油猴更新信息'))));
+  checkUpdateHeader(target, catMeta);
+  checkUpdateHeader(target, gitMeta);
+  console.log('油猴更新信息 · 已通过 · ' + target.version + ' · 两端均与安装文件头一致');
 }
 
 export function destinationState(target, published, label) {
@@ -362,7 +367,8 @@ async function run(args) {
 
   const commit = git(['rev-parse', 'HEAD'], '读取当前提交').toString().trim();
   const target = localArtifact(commit);
-  checkUpdateUrls(target);
+  const metaFile = filename.replace(/\.user\.js$/, '.meta.js');
+  checkUpdateHeader(target, readArtifact(git(['show', commit + ':' + metaFile], '读取更新信息')));
   if (publish && target.version !== expected) throw new ReleaseError('--version 与已提交脚本的 @version 不符。');
   const changelog = notesPath ? await readFile(notesPath, 'utf8').then(text => text.trim()).catch(() => '') : '更新至 ' + target.version;
   if (!changelog) throw new ReleaseError('更新日志文件无法读取或内容为空。');
@@ -420,7 +426,7 @@ async function run(args) {
       }
       printStage('ScriptCat 同步', '已通过', target);
     }
-    await verifyUpdate(target);
+    await verifyUpdate(target, pinned);
     const [finalRaw, finalInstall] = await Promise.all([readWithRetry(readRaw), readWithRetry(readInstall)]);
     if (destinationState(target, finalInstall, 'ScriptCat 最终核对') !== 'equal') throw new ReleaseError('ScriptCat 安装文件尚未通过最终校验。');
     if (destinationState(target, finalRaw, 'GitHub 最终核对') !== 'equal') {

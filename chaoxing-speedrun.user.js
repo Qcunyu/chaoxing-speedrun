@@ -2,8 +2,6 @@
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
 // @version      2.2
-// @updateURL    https://scriptcat.org/scripts/code/9309/%E5%AD%A6%E4%B9%A0%E9%80%9A%E9%80%9F%E9%80%9A%20%C2%B7%20Chaoxing%20Any%25.meta.js
-// @downloadURL  https://scriptcat.org/scripts/code/9309/%E5%AD%A6%E4%B9%A0%E9%80%9A%E9%80%9F%E9%80%9A%20%C2%B7%20Chaoxing%20Any%25.user.js
 // @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业，两个站点共用 DeepSeek 设置和自动提交开关。
 // @license      MIT
 // @match        https://*.chaoxing.com/*

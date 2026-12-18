@@ -11,7 +11,7 @@ node tools/release.mjs verify
 node --test tools/release.test.mjs
 ~~~
 
-验收从已提交的 HEAD 读取脚本，因此 Git 的换行转换和未提交的编辑不会影响比对。输出分别说明代码检查、GitHub 发布和 ScriptCat 同步的结果。三处都应显示同一版本和 SHA-256。工具还会读取 ScriptCat 的 `.meta.js`，核对版本号、脚本身份、检查更新地址和下载地址。元数据仅含文件头，无需与完整安装文件比较哈希。
+验收从已提交的 HEAD 读取脚本，因此 Git 的换行转换和未提交的编辑不会影响比对。输出分别说明代码检查、GitHub 发布和 ScriptCat 同步的结果。三处都应显示同一版本和 SHA-256。工具还会核对 GitHub 和 ScriptCat 的 `.meta.js` 是否与完整脚本的文件头一致。元数据仅含文件头，无需与完整安装文件比较哈希。
 
 ## 正式发布
 
