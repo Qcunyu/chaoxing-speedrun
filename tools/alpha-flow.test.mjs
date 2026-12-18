@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 // 直接运行发布文件中的决策函数。控件、时钟及存储均为本地替身。
 const source = readFileSync(new URL('../chaoxing-speedrun.user.js', import.meta.url), 'utf8');
 const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaSubmit', 'alphaAdvance',
-  'alphaMove', 'takeAlphaResume', 'refreshAlphaNext', 'alphaIncomplete',
+  'alphaMove', 'takeAlphaResume', 'refreshAlphaNext', 'alphaIncomplete', 'alphaRecheckProgram', 'alphaProgram',
   'programSections', 'alphaProgramLayout', 'alphaWriteProgram']
   .map(name => {
     const start = source.indexOf('  function ' + name + '(');
@@ -21,7 +21,7 @@ function scenario() {
   const item = { number: '1', root: { contains: el => el === button } };
   const run = {
     item, path: '/task', dialog: { querySelector: () => selected },
-    skipped: new Set(), deferred: new Set(), occupied: new Map(), peerPassed: new Set(), count: 5,
+    skipped: new Set(), deferred: new Set(), occupied: new Map(), peerPassed: new Set(), checked: new Set(), count: 5,
   };
   const ctx = {
     Date: { now: () => ctx.time }, time: 10000, requestSession: 'page1',
@@ -142,6 +142,74 @@ test('manual mode, no countdown, rejection, and a busy request never cause refre
   assert.deepEqual(clicks, ['2']);
   run.refreshDisabled = true;
   assert.equal(ctx.refreshAlphaNext(run, '2'), false);
+});
+
+test('a stalled program can refresh once, only after a matching automatic submission', () => {
+  const { ctx, run, item, clicks } = scenario();
+  const file = 'Example.java';
+  const code = 'class Example {}';
+  item.program = { data: { file } };
+  item.expected = code;
+  run.refreshDisabled = true; // 倒计时刷新已禁用，判题复查独立计数。
+  const check = () => ctx.alphaRecheckProgram(run, item);
+  assert.equal(check(), false);
+  item.pending = { at: ctx.time };
+  ctx.time += 29999;
+  assert.equal(check(), false);
+  ctx.time++;
+  ctx.auto = false;
+  assert.equal(check(), false);
+  ctx.auto = true;
+  for (const doc of [null, { file: 'Other.java', code }, { file, code: code + ' // edited' }]) {
+    ctx.alphaProgramEditor = () => doc;
+    assert.equal(check(), true);
+  }
+  assert.deepEqual(clicks, []);
+  ctx.alphaProgramEditor = (_, inspect) => inspect && { file, code };
+  assert.equal(check(), true);
+  const saved = ctx.takeAlphaResume(run.path);
+  assert.equal(saved.number, '1');
+  assert.equal(saved.recheck, true);
+  assert.deepEqual([...saved.checked], ['1']);
+  assert.equal(JSON.stringify(saved).includes(code), false);
+  assert.equal(ctx.takeAlphaResume(run.path), undefined);
+  run.reloading = false;
+  run.checked = new Set(saved.checked);
+  check();
+  assert.match(item.issue, /不再重复提交/);
+  assert.deepEqual(clicks, ['刷新']);
+});
+
+test('after reload an uncertain list, card or judge never authorizes another attempt', () => {
+  for (const mode of ['list', 'card', 'judging', 'disabled', 'ready']) {
+    const { ctx, run, item, button, clicks } = scenario();
+    run.recheckNumber = item.number;
+    run.rowUnanswered = mode !== 'list';
+    button.disabled = mode === 'disabled';
+    const status = { innerText: mode === 'judging' ? '正在检查......' : '' };
+    item.root.querySelector = s => s.includes('button') ? button : status;
+    const current = { classList: { contains: name => name === 'status-unDo' && mode !== 'card' } };
+    let reads = 0;
+    ctx.alphaProgramEditor = () => { reads++; return null; };
+    ctx.alphaProgram(run, item, current);
+    assert.equal(reads, mode === 'ready' ? 1 : 0, mode);
+    assert.equal(Boolean(item.issue), mode !== 'ready', mode);
+    assert.deepEqual(clicks, []);
+  }
+});
+
+test('a successful judge result never triggers resubmission even if the card lags', () => {
+  const { ctx, run, item, button, clicks } = scenario();
+  const status = { innerText: '全部检查通过' };
+  item.root.querySelector = s => s.includes('button') ? button : status;
+  item.pending = { at: ctx.time };
+  ctx.alphaProgram(run, item, {});
+  assert.equal(item.issue, undefined);
+  status.innerText = '';
+  ctx.time += 30000;
+  ctx.alphaProgram(run, item, {});
+  assert.match(item.issue, /答题卡未更新/);
+  assert.deepEqual(clicks, []);
 });
 
 test('a resume marker never applies to another task, to manual mode, or after expiry', () => {

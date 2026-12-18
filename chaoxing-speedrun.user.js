@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      2.2
+// @version      2.2.1
 // @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业，两个站点共用 DeepSeek 设置和自动提交开关。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -3216,15 +3216,16 @@
     }
   }
 
-  function refreshAlphaNext(run, number) {
-    if (run.refreshDisabled || run.reloading || run.busy || run !== alphaRun || run.path !== location.pathname
-        || run.closed || !run.item?.seconds || !autoSubmitEnabled()) return false;
+  function refreshAlphaNext(run, number, recheck = false) {
+    if (run.reloading || run.busy || run !== alphaRun || run.path !== location.pathname || run.closed || !autoSubmitEnabled()) return false;
+    if (!recheck && (run.refreshDisabled || !run.item?.seconds)) return false;
     const next = { path: run.path, count: run.count, number, skipped: [...run.skipped], deferred: [...run.deferred],
-      at: Date.now(), source: run.previousSession || requestSession, waitUntil: run.programUntil };
+      at: Date.now(), source: run.previousSession || requestSession, waitUntil: run.programUntil,
+      recheck, checked: [...(run.checked || [])] };
     try {
       sessionStorage.setItem(ALPHA_RESUME, JSON.stringify(next));
       run.reloading = Date.now();
-      alphaStatus(`切题时仍有倒计时，刷新后继续第 ${number} 题。`);
+      alphaStatus(recheck ? `第 ${number} 题判题超时，重新核对作业进度。` : `切题时仍有倒计时，刷新后继续第 ${number} 题。`);
       location.reload();
       return true;
     } catch (error) {
@@ -3372,14 +3373,21 @@
     const entries = [...card.querySelectorAll('li button')].filter(button =>
       usable(button) && button.textContent.trim() === '做作业' && button.closest('li').querySelector('p.cursor-pointer'));
     // 默认只展示前五题。目标未展开时先进入答题卡，再按题号定位。
-    const first = (run.resume && entries.find(button =>
-      button.closest('li').querySelector('p.cursor-pointer').previousElementSibling?.textContent.trim() === run.resume.number + '.')) || entries[0];
+    const target = run.resume && entries.find(button =>
+      button.closest('li').querySelector('p.cursor-pointer').previousElementSibling?.textContent.trim() === run.resume.number + '.');
+    if (run.resume?.recheck && !target && !run.expanded) {
+      const more = workControl(card, /^显示余下\s*\d+\s*项$/);
+      if (more) { run.expanded = true; more.click(); return; }
+    }
+    const first = target || entries[0];
     if (!first) {
       const more = workControl(card, /^显示余下\s*\d+\s*项$/);
       if (more && !run.expanded) { run.expanded = true; more.click(); return; }
       alphaStatus('未找到可作答的练习，等待你打开答题卡。');
       return;
     }
+    if (run.resume?.recheck) run.rowUnanswered = Boolean(target &&
+      [...target.closest('li').querySelectorAll('span')].some(el => /^0\s*\/\s*1$/.test(el.textContent.trim())));
     run.opened = true;
     alphaStatus(run.resume ? `刷新后正在恢复第 ${run.resume.number} 题。` : '正在打开第一道未完成的练习。');
     first.click();
@@ -3520,7 +3528,7 @@
     return !depth && methods.length ? { mode: 'methods', sections: methods } : null;
   }
 
-  function alphaProgramEditor(root) {
+  function alphaProgramEditor(root, inspectOnly = false) {
     const pane = root.querySelector('.center-split-panel');
     const files = pane?.querySelectorAll('[role=tab]');
     if (!files?.length) return null;
@@ -3529,7 +3537,7 @@
     if (!visible(wrapper)) return null;
     const editor = wrapper.CodeMirror ?? pageWindow(document).document
       .querySelector('.exercise-task-answer .programming-exercise .center-split-panel .CodeMirror')?.CodeMirror;
-    if (!editor?.getValue || !editor?.replaceRange || !editor?.posFromIndex || editor.getOption('readOnly')) return null;
+    if (!editor?.getValue || !editor?.replaceRange || !editor?.posFromIndex || (!inspectOnly && editor.getOption('readOnly'))) return null;
     const code = editor.getValue('\n');
     const file = files[0].textContent.trim();
     return file ? { editor, code, file } : null;
@@ -3726,14 +3734,56 @@
     scheduleInspection();
   }
 
+  function alphaRecheckProgram(run, item) {
+    const { number } = item;
+    if (!item.pending || Date.now() - item.pending.at < 30000 || !autoSubmitEnabled()) return false;
+    const doc = alphaProgramEditor(item.root, true);
+    if (!doc || doc.file !== item.program.data.file || doc.code !== item.expected) {
+      alphaStatus(`第 ${number} 题未能核对编辑器，保留现场等待判题。`);
+      return true;
+    }
+    if (!run.checked.has(number)) {
+      run.checked.add(number);
+      if (refreshAlphaNext(run, number, true)) return true;
+    }
+    item.issue = '判题仍无结果，保留待核对状态，不再重复提交';
+    scheduleInspection();
+    return true;
+  }
+
   function alphaProgram(run, item, current) {
     const { root, number } = item;
     const label = `第 ${number} 题`;
     const button = root.querySelector('.code-exec-submit .submit-btn button');
     const status = root.querySelector('.exec-status-info');
     const feedback = status?.innerText.trim() || '';
+    if (item.passSince != null || /全部检查通过/.test(feedback)) {
+      // 已收到成功反馈，不能按“无结果”重交。答题卡不同步时保留题号，继续后面的题。
+      item.passSince ??= Date.now();
+      if ((item.pending || run.recheckNumber === number) && autoSubmitEnabled() && Date.now() - item.passSince >= 30000) {
+        item.issue = '检查已通过但答题卡未更新，保留待核对状态';
+        scheduleInspection();
+      } else alphaStatus(label + ' 检查已通过，等待答题卡更新。');
+      return;
+    }
+    if (run.recheckNumber === number) {
+      if (!button || !status || !root.querySelector('.exercise-content .rich-content')) {
+        alphaIncomplete(run, item, '正在核对刷新后的判题状态');
+        return;
+      }
+      if (alphaSeconds(button)) { alphaStatus(label + ' 等待网站重新开放提交。'); return; }
+      if (!run.rowUnanswered || !current.classList.contains('status-unDo') || feedback
+          || !usable(button) || button.textContent.trim() !== '提交') {
+        item.issue = '刷新后仍无法确认未作答，保留题号，不重复提交';
+        scheduleInspection();
+        return;
+      }
+      run.recheckNumber = null;
+      trace('AlphaCoding 复查', label + ' 列表和答题卡均显示未作答，提交已重新开放，限重试一次');
+    }
     // 编程判题会锁住编辑器和按钮。先看页面状态，避免把判题中的空编辑器当成一道新题。
     if (/正在检查|检查中|正在判题|判题中/.test(feedback)) {
+      if (alphaRecheckProgram(run, item)) return;
       if (item.pending) item.pending.checking = true;
       item.checkingSince ??= item.pending?.at ?? Date.now();
       const elapsed = Math.floor((Date.now() - item.checkingSince) / 1000);
@@ -3745,11 +3795,8 @@
       return;
     }
     item.checkingSince = null;
-    if (/全部检查通过/.test(feedback)) {
-      alphaStatus(label + ' 检查已通过，等待答题卡更新。');
-      return;
-    }
     if (item.pending && alphaRateRejected(item, button, feedback)) return;
+    if (item.pending && !feedback && alphaRecheckProgram(run, item)) return;
     const doc = alphaProgramEditor(root);
     if (doc?.issue || !doc || !button) {
       alphaIncomplete(run, item, doc?.issue || '代码编辑器或提交按钮尚未就绪');
@@ -3910,7 +3957,7 @@
     if (alphaRun?.path !== path || (dialog && (alphaRun.closed || (alphaRun.dialog && alphaRun.dialog !== dialog)))) {
       releaseAlphaItem(alphaRun?.item);
       alphaRun = { path, resume: takeAlphaResume(path), skipped: new Set(), deferred: new Set(), revision: keyRevision,
-        occupied: new Map(), confirmed: new Set(), peerPassed: new Set() };
+        checked: new Set(), occupied: new Map(), confirmed: new Set(), peerPassed: new Set() };
     }
     const run = alphaRun;
     if (run.reloading) {
@@ -3961,6 +4008,11 @@
         if (saved.waitUntil > Date.now() && saved.waitUntil <= Date.now() + 3600000) run.programUntil = saved.waitUntil;
         run.skipped = new Set(saved.skipped);
         run.deferred = new Set(saved.deferred);
+        if (Array.isArray(saved.checked)) run.checked = new Set(saved.checked);
+        if (saved.recheck && saved.number === number) {
+          run.recheckNumber = number;
+          run.checked.add(number);
+        }
         trace('AlphaCoding 刷新', `已恢复答题卡，当前第 ${number} 题`);
       }
       run.resume = null;
@@ -4001,6 +4053,10 @@
     }
     if (!current.matches('.status-unDo,.status-unPass')) { alphaStatus('等待答题卡确认当前状态。'); return; }
     if (run.occupied.get(number) > Date.now()) { alphaAdvance(run, buttons, index); return; }
+    if (run.recheckNumber === number && !root.matches('.programming-exercise')) {
+      alphaIncomplete(run, item, '正在重新定位编程题');
+      return;
+    }
     const attachments = root.querySelector('.exercise-attachments');
     if (attachments && (attachments.textContent.trim() || attachments.querySelector('a,button,img,video,audio'))) {
       item.issue = '题目另有附件，无法确认材料完整';
