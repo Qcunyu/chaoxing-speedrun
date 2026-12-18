@@ -8,7 +8,8 @@ import { createHash } from 'node:crypto';
 const source = readFileSync(new URL('../chaoxing-speedrun.user.js', import.meta.url), 'utf8');
 const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaSubmit', 'alphaAdvance',
   'alphaMove', 'takeAlphaResume', 'refreshAlphaNext', 'alphaIncomplete', 'alphaRecheckProgram', 'alphaProgram',
-  'programSections', 'alphaProgramLayout', 'alphaWriteProgram', 'alphaEditKey', 'alphaRememberEdit', 'alphaRestoreEdit',
+  'programSections', 'alphaInputGap', 'alphaProgramLayout', 'alphaWriteProgram', 'alphaEditKey', 'alphaRememberEdit', 'alphaRestoreEdit',
+  'alphaPreparedDraft',
   'appendAlphaSource', 'safeReportText', 'alphaProgramEditor']
   .map(name => {
     const start = source.indexOf('  function ' + name + '(');
@@ -23,7 +24,7 @@ function scenario() {
   const item = { number: '1', root: { contains: el => el === button } };
   const run = {
     item, path: '/task', dialog: { querySelector: () => selected },
-    skipped: new Set(), deferred: new Set(), occupied: new Map(), peerPassed: new Set(), checked: new Set(), count: 5,
+    skipped: new Set(), deferred: new Set(), drafts: new Map(), occupied: new Map(), peerPassed: new Set(), checked: new Set(), count: 5,
   };
   const ctx = {
     Date: { now: () => ctx.time }, time: 10000, requestSession: 'page1',
@@ -376,6 +377,55 @@ test('a comment after Scanner input marks a gap, existing logic and resources ar
   }
   assert.equal(ctx.alphaProgramLayout(prefix + '    String s="// TODO";\n' + suffix, 'Program.java'), null);
   assert.equal(ctx.alphaProgramLayout(prefix + '    // 输入已读取\n' + suffix, 'Program.java'), null);
+});
+
+test('input-only Java main is recognized by structure despite a new comment or no comment', () => {
+  const { ctx } = scenario();
+  const head = 'import java.util.Scanner;\n\npublic class Program {\n    public static void main(String[] args) {\n' +
+    '        Scanner sc = new Scanner(System.in);\n        int score = sc.nextInt();\n';
+  const end = '    }\n}';
+  const sample = head + '        // 请使用嵌套选择语句输出结果\n        \n' + end;
+  assert.equal(sample.length, 215);
+  assert.equal(ctx.alphaProgramLayout(sample, 'Program.java')?.mode, 'slots');
+  for (const [body, tail] of [
+    [head, end], [head + '        // 业务需求见题面\n', end],
+    [head.replace('score = sc.nextInt()', 'x = sc.nextInt(), y = sc.nextInt()'), '        sc.close();\n' + end],
+    [head.replace('Scanner sc', 'Scanner reader').replace('int score = sc.nextInt()', 'String word = reader.nextLine()'), end],
+  ]) {
+    const source = body + tail;
+    const layout = ctx.alphaProgramLayout(source, 'Program.java', '输出格式：按题意输出');
+    assert.equal(layout?.mode, 'slots');
+    assert.equal(layout.sections.length, 1);
+    assert.equal(layout.sections[0].from, body.length);
+    assert.equal(layout.sections[0].to, body.length);
+  }
+  for (const change of ['System.out.println(score);', 'if (score > 0) score--;', 'int next = score + 1;',
+    'int n = other.nextInt();', 'score = sc.nextInt();', 'String s = "sc.nextInt();";']) {
+    assert.equal(ctx.alphaProgramLayout(head + change + '\n\n' + end, 'Program.java', '输出格式：等级'), null, change);
+  }
+  assert.equal(ctx.alphaProgramLayout(head.replace('main(', 'helper(') + '\n' + end, 'Program.java', '输出格式：等级'), null);
+});
+
+test('an unsubmitted draft is reused only for the original template or its exact fill', () => {
+  const { ctx, run, item } = scenario();
+  const draft = { stem: 'task', file: 'Example.java', before: 'template', after: 'filled' };
+  const read = (code, stem = draft.stem, file = draft.file, unanswered = true) =>
+    ctx.alphaPreparedDraft(run, item, { file, code }, stem, { classList: { contains: () => unanswered } });
+  run.drafts.set(item.number, draft);
+  assert.equal(read('template'), draft);
+  assert.equal(read('filled'), draft);
+  assert.equal(read(''), undefined);
+  assert.equal(run.drafts.get(item.number), draft);
+  for (const args of [['edited'], ['template', 'new task'], ['template', 'task', 'Other.java'], ['filled', 'task', 'Example.java', false]]) {
+    item.manual = false;
+    run.drafts.set(item.number, draft);
+    assert.equal(read(...args), undefined);
+    assert.equal(item.manual, args[0] === 'edited');
+    assert.equal(run.drafts.size, 0);
+  }
+  run.drafts.set(item.number, draft);
+  ctx.auto = false;
+  assert.equal(read('filled'), undefined);
 });
 
 test('a retry after reload requires the identical file, code, task, number and statement', () => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      2.2.2
+// @version      2.2.3
 // @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业，两个站点共用 DeepSeek 设置和自动提交开关。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -3379,6 +3379,7 @@
     if (run.dialog) {
       // 关闭作答窗口是明确的暂停操作。作业列表的进度要等窗口关闭才会更新。
       releaseAlphaItem(run.item);
+      run.drafts.clear();
       run.closed = true;
       alphaStatus('已关闭答题卡，重新打开题目即可继续。');
       return;
@@ -3518,7 +3519,37 @@
     return sections;
   }
 
-  function alphaProgramLayout(code, file) {
+  // 先确认 main 里只有 Scanner 初始化及读取语句，不能把已有的计算或输出当作空白模板。
+  function alphaInputGap(code, skeleton, header, begin, end, stem) {
+    if (!/\bstatic\s+void\s+main\s*\(/.test(header)) return;
+    const body = skeleton.slice(begin, end);
+    const setup = body.match(/^\s*(?:final\s+)?(?:(?:java\.util\.)?Scanner|var)\s+([\w$]+)\s*=\s*new\s+(?:java\.util\.)?Scanner\s*\(\s*System\s*\.\s*in\s*\)\s*;/);
+    if (!setup) return;
+    const close = body.match(/([\w$]+)\s*\.\s*close\s*\(\s*\)\s*;\s*$/);
+    if (close && close[1] !== setup[1]) return;
+    const limit = close ? begin + close.index : end;
+    const reads = skeleton.slice(begin + setup[0].length, limit).trim();
+    if (!reads.endsWith(';')) return;
+    const declared = new Set();
+    for (const statement of reads.slice(0, -1).split(';')) {
+      const declaration = statement.trim().match(/^(?:final\s+)?(?:var|int|long|double|float|byte|boolean|short|char|String)\s+([\s\S]+)$/);
+      if (!declaration) return;
+      for (const part of declaration[1].split(',')) {
+        const read = part.trim().match(/^([\w$]+)\s*=\s*([\w$]+)\s*\.\s*next(?:Int|Line|Long|Double|Float|Byte|Boolean|Short)?\s*\(\s*\)(?:\s*\.\s*charAt\s*\(\s*0\s*\))?$/);
+        if (!read || read[2] !== setup[1] || declared.has(read[1])) return;
+        declared.add(read[1]);
+      }
+    }
+    const lastRead = skeleton.lastIndexOf(';', limit - 1) + 1;
+    const gap = code.slice(lastRead, limit);
+    if (!/输出(?:格式|描述|要求|样例|示例|\s*[:：])|(?:样例|示例)输出/.test(stem) &&
+        !/\n[ \t]*\r?\n/.test(gap) && !/\/[/*]+\s*请(?:用|使用|根据|编写|计算|输出|判断)/.test(gap)) return;
+    // 在最后一行的缩进之前插入，保留原始注释、空行以及可选的 close()。
+    const line = code.lastIndexOf('\n', limit - 1) + 1;
+    return line >= lastRead && !code.slice(line, limit).trim() ? line : limit;
+  }
+
+  function alphaProgramLayout(code, file, stem = '') {
     const sections = programSections(code);
     if (sections) return { mode: 'blocks', sections };
     if (!/^[\p{L}_$][\p{L}\p{N}_$]*\.java$/u.test(file)) return null;
@@ -3565,7 +3596,8 @@
             methods.push({ from: end, to: end, body: '' });
           } else {
             // 保留输入、变量声明和资源清理。指令后已有实现时不重复插入。
-            const at = hints.findLast(pos => pos >= begin && pos <= end);
+            const at = hints.findLast(pos => pos >= begin && pos <= end) ??
+              alphaInputGap(code, skeleton, header, begin, end, stem);
             if (at != null && /^\s*(?:[\w$]+\s*\.\s*close\s*\(\s*\)\s*;\s*)?$/.test(skeleton.slice(at, end))) {
               methods.push({ from: at, to: at, body: '' });
               partial = true;
@@ -3794,6 +3826,7 @@
       return;
     }
     if (item.program?.sections) {
+      run.drafts.delete(item.number);
       try { alphaRememberEdit(run, item); }
       catch (error) { trace('AlphaCoding 复核', '无法记录本次写入位置（' + error.name + '），刷新后将保留现有代码', 'WARN'); }
     }
@@ -3837,9 +3870,27 @@
     return true;
   }
 
+  // 等待倒计时时切走，网站可能还原初始模板，也可能保留刚填的代码。只复用这两种完全一致的状态。
+  function alphaPreparedDraft(run, item, doc, stem, current) {
+    const draft = run.drafts.get(item.number);
+    if (!draft) return;
+    if (!autoSubmitEnabled() || !current.classList.contains('status-unDo') || draft.stem !== stem || draft.file !== doc.file) {
+      run.drafts.delete(item.number);
+      return;
+    }
+    if (doc.code !== draft.before && doc.code !== draft.after) {
+      if (!doc.code.trim()) return; // 编辑器初始化时可能先挂载一个空文档。
+      run.drafts.delete(item.number);
+      item.manual = true;
+      return;
+    }
+    return draft;
+  }
+
   function alphaProgram(run, item, current) {
     const { root, number } = item;
     const label = `第 ${number} 题`;
+    if (item.manual) { alphaStatus(label + ' 代码已变更，保留当前编辑内容。'); return; }
     const button = root.querySelector('.code-exec-submit .submit-btn button');
     const status = root.querySelector('.exec-status-info');
     const feedback = status?.innerText.trim() || '';
@@ -3897,9 +3948,16 @@
         .map(node => secretElementText(node, null, true, images, true));
       if (parts.some(p => p.unknown || p.unreadableMedia)) { item.issue = '题面包含无法读取的材料'; return; }
       const stem = parts.map(p => p.text).filter(Boolean).join('\n');
-      const restored = autoSubmitEnabled() && (item.confirmedUnanswered || current.classList.contains('status-unPass'))
-        && alphaRestoreEdit(run, item, doc, stem);
-      const layout = restored || alphaProgramLayout(doc.code, doc.file);
+      const draft = !images.length && alphaPreparedDraft(run, item, doc, stem, current);
+      if (item.manual) { alphaStatus(label + ' 代码已变更，保留当前编辑内容。'); return; }
+      if (!draft && run.drafts.has(number) && !doc.code.trim()) {
+        alphaIncomplete(run, item, '正在等待原始模板恢复');
+        return;
+      }
+      const restored = draft && draft.after === doc.code ? draft
+        : autoSubmitEnabled() && (item.confirmedUnanswered || current.classList.contains('status-unPass'))
+          && alphaRestoreEdit(run, item, doc, stem);
+      const layout = restored || alphaProgramLayout(doc.code, doc.file, stem);
       if (!layout) {
         traceState('AlphaCoding 模板', label + ' · ' + doc.code.length + ' 字符 · 文件类型 ' +
           (doc.file.endsWith('.java') ? 'Java' : '其他') + ' · 标记 ' + (programSections(doc.code)?.length || 0) +
@@ -3917,7 +3975,12 @@
         alphaIncomplete(run, item, '填空区已有代码，保留原内容供你检查');
         return;
       }
-      if (restored) {
+      if (draft) {
+        item.answer = draft.answer;
+        item.attempts = draft.attempts;
+        item.applied = doc.code === draft.after;
+        trace('AlphaCoding 编辑器', label + ' 题面和代码未变，沿用未提交的答案');
+      } else if (restored) {
         const previous = doc.sections.map(({ from, to }) => doc.code.slice(from, to).trim());
         item.attempts = restored.attempts;
         if (item.confirmedUnanswered) {
@@ -3940,10 +4003,12 @@
         mode: layout.mode, file: doc.file, template, answerSlots: doc.sections.map((_, i) => i + 1) };
       item.program = { type: 'program', data, images, sections: layout.sections };
       item.expected = doc.code;
-      const description = { file: '整份文件', classBody: '类体补全', methods: '构造器或方法体', slots: '注释指定的补全位置', blocks: '标记区' }[layout.mode];
+      const description = { file: '整份文件', classBody: '类体补全', methods: '构造器或方法体', slots: '方法内的补全位置', blocks: '标记区' }[layout.mode];
       trace('AlphaCoding 编辑器', label + ' · ' + description + ' · ' + doc.sections.length + ' 个写入区');
     }
     if (doc.code !== item.expected || doc.file !== item.program.data.file) {
+      run.drafts.delete(number);
+      item.manual = true;
       alphaStatus(label + ' 代码已变更，保留当前编辑内容。');
       return;
     }
@@ -3978,6 +4043,11 @@
       if (!item.expected) { item.issue = '代码编辑器回读与预期内容不一致'; return; }
       item.program.sections = doc.sections;
       item.applied = true;
+      if (autoSubmitEnabled() && !item.lastCode && !item.program.images.length && current.classList.contains('status-unDo')) {
+        const { stem, file, mode } = item.program.data;
+        run.drafts.set(number, { stem, file, mode, before: doc.code, after: item.expected, sections: doc.sections,
+          answer: item.answer, attempts: item.attempts });
+      }
       scheduleInspection();
       return;
     }
@@ -4062,7 +4132,7 @@
     if (alphaRun?.path !== path || (dialog && (alphaRun.closed || (alphaRun.dialog && alphaRun.dialog !== dialog)))) {
       releaseAlphaItem(alphaRun?.item);
       alphaRun = { path, resume: takeAlphaResume(path), skipped: new Set(), deferred: new Set(), revision: keyRevision,
-        checked: new Set(), occupied: new Map(), confirmed: new Set(), peerPassed: new Set() };
+        checked: new Set(), drafts: new Map(), occupied: new Map(), confirmed: new Set(), peerPassed: new Set() };
     }
     const run = alphaRun;
     if (run.reloading) {
@@ -4129,6 +4199,7 @@
     }
     item.seconds = seconds;
     if (current.classList.contains('status-pass') || run.peerPassed.has(number)) {
+      run.drafts.delete(number);
       if (current.classList.contains('status-pass') && !run.confirmed.has(number)) {
         run.confirmed.add(number);
         alphaPeers?.postMessage({ path, count: run.count, passed: [number] });
@@ -4137,6 +4208,7 @@
       alphaAdvance(run, buttons, index);
       return;
     }
+    if (!autoSubmitEnabled() || run.revision !== keyRevision) run.drafts.clear();
     if (run.revision !== keyRevision) { run.revision = keyRevision; run.error = null; }
     if (run.error) { alphaStatus(`第 ${number} 题暂停。${run.error}`); return; }
     if (item.defer && autoSubmitEnabled()) {
