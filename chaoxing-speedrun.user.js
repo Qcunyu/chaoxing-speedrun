@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      2.2.4
+// @version      2.2.5
 // @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业，两个站点共用 DeepSeek 设置和自动提交开关。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -483,8 +483,11 @@
       pre.textContent = safeReportText(doc.code.replace(
         /(["']?\b(?:password|api[_-]?key|access[_-]?token|secret|authorization|cookie|token)["']?\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n])*\2/gi, '$1[已隐藏]'));
       snapshot.body.append(pre);
-      label.textContent = '第 ' + number + ' 题 · ' + file + ' · ' + doc.code.split('\n').length + ' 行' +
+      const switching = alphaIdentity(root, number).matches === false;
+      const heading = switching ? '答题卡第 ' + number + ' 题与题面尚未同步，以下代码来自切换中的编辑器' : '第 ' + number + ' 题';
+      label.textContent = heading + ' · ' + file + ' · ' + doc.code.split('\n').length + ' 行' +
         (doc.code !== pre.textContent ? '（部分敏感字段已隐藏）' : '');
+      if (switching) return '已导出切题中的编辑器内容，题号和题面尚未同步。';
       return '已导出第 ' + number + ' 题的活动文件 ' + file + '。';
     } catch (error) {
       return label.textContent = '读取当前编程题源码失败（' + error.name + '），已保留页面结构。';
@@ -3480,6 +3483,21 @@
     next.click();
   }
 
+  // 答题卡、题面和编辑器分别更新。用作业列表中的显式编号校验题面，不能按标题反推题号（可能重名）。
+  function alphaIdentity(root, number) {
+    const normalize = text => (text || '').normalize('NFKC').replace(/[\s\u200b\ufeff]+/g, '');
+    const title = normalize(root.querySelector('.exercise-title, .exercise-content h2')?.textContent);
+    const cards = root.ownerDocument?.querySelectorAll('article.task_item');
+    if (!title || cards?.length !== 1) return { title, matches: null };
+    const labels = cards[0].querySelectorAll('li p.cursor-pointer');
+    for (const p of labels) {
+      if (p.previousElementSibling?.textContent.trim() !== number + '.') continue;
+      const expected = normalize(p.textContent);
+      if (expected) return { title, matches: expected === title };
+    }
+    return { title, matches: null };
+  }
+
   function readAlphaQuestion(root) {
     const images = [];
     function read(node) {
@@ -3494,6 +3512,12 @@
     const content = read(body);
     const stem = title && !content.startsWith(title) ? [title, content].filter(Boolean).join('\n') : content;
     if (!stem || (body && !content && (body.textContent.trim() || body.querySelector(WORK_INLINE_MEDIA)))) return;
+    // 简答题同样带 single-choice-exercise 类，实际答题控件是 Markdown 编辑器。
+    if (root.matches('.exercise-short-answer') || kind === '简答题') {
+      if (!content || !body?.querySelector('.rich-content')) return;
+      const data = { type: '简答', stem, answerSlots: [1] };
+      return { type: 'short', data, images, signature: JSON.stringify([data, images.map(i => i.source)]) };
+    }
     const choices = [...root.querySelectorAll('.choice-options-list .option-item')].map(row => ({
       input: row.querySelector('input:is([type=radio],[type=checkbox])'),
       text: read(row.querySelector('.rich-content')),
@@ -3779,7 +3803,8 @@
     const at = Date.now();
     const recent = GM_getValue('alphaProgramEdits', [])
       .filter(saved => at - saved.at < 86400000 && saved.id !== id).slice(-31);
-    recent.push({ id, at, mode: data.mode, attempts: item.attempts, sections: sections.map(({ from, to }) => ({ from, to })) });
+    recent.push({ id, at, version: GM_info.script.version, mode: data.mode, attempts: item.attempts,
+      sections: sections.map(({ from, to }) => ({ from, to })) });
     GM_setValue('alphaProgramEdits', recent);
   }
 
@@ -3791,11 +3816,24 @@
     return saved;
   }
 
+  // 旧版本在答错后把尝试次数和代码指纹一起保存。升级可对完全吻合的失败记录再核对一次，
+  // 发请求前即写入版本标记，重开答题卡或刷新不会再次获得机会。
+  function alphaClaimReview(id) {
+    const entries = GM_getValue('alphaProgramEdits', []);
+    const entry = entries.find(e => e.id === id);
+    if (!entry || entry.attempts < MAX_ANSWER_REQUESTS || Date.now() - entry.at >= 86400000
+        || entry.version === GM_info.script.version) return false;
+    entry.version = GM_info.script.version;
+    GM_setValue('alphaProgramEdits', entries);
+    return true;
+  }
+
   async function alphaRequest(run, item, question, key) {
     const revision = keyRevision;
     const current = () => alphaRun === run && run.path === location.pathname && run.item === item
       && item.signature === question.signature
       && item.root.isConnected && run.dialog.querySelector('.exercise-nav-btn.current')?.textContent.trim() === item.number
+      && alphaIdentity(item.root, item.number).matches !== false
       && keyRevision === revision && GM_getValue(API_KEY, '') === key;
     run.busy = true;
     const attempt = ++item.attempts;
@@ -3804,7 +3842,8 @@
     try {
       const data = { ...question.data };
       const program = question.type === 'program';
-      if (program && item.lastCode) {
+      const short = question.type === 'short';
+      if ((program || short) && item.lastCode) {
         data.lastAnswer = item.lastCode;
         data.feedback = item.feedback;
       } else if (item.wrong.length) {
@@ -3814,14 +3853,32 @@
           if (!data.allowedOptionIds.length) { item.issue = '所有单选项都被判错'; return; }
         }
       }
-      if (item.correction) data.correction = program ? item.correction : choiceCorrection(item.correction);
+      if (item.correction) data.correction = program || short ? item.correction : choiceCorrection(item.correction);
       let prompt;
       try { prompt = await questionContent(JSON.stringify(data), question.images); }
       catch (error) { if (current()) item.issue = error.message; return; }
       if (!current()) return;
-      const result = await askDeepSeek(prompt, key, program ? 'program' : true, program ? 6000 : attempt === 1 ? 1500 : 3000,
+      if (item.upgradeReview) {
+        const selected = run.dialog.querySelector('.exercise-nav-btn.current');
+        if (!autoSubmitEnabled() || !selected?.classList.contains('status-unPass') || !alphaClaimReview(item.upgradeReview)) {
+          item.issue = '旧版代码复核已结束或自动提交已关闭';
+          return;
+        }
+        item.upgradeReview = null;
+      }
+      const result = await askDeepSeek(prompt, key, program ? 'program' : short ? 'text' : true, program ? 6000 : attempt === 1 ? 1500 : 3000,
         { source, attempt, think: attempt > 1 });
       if (!current()) return;
+      if (short) {
+        const { values, issue } = workTextAnswers(result, data.answerSlots, question);
+        const answer = values?.[0]?.replace(/\r\n?/g, '\n').trim();
+        if (!answer || answer === item.lastCode?.[0]) {
+          item.correction = issue || (answer ? '请根据反馈修正未通过的简答，不要重复原答案。' : '请用 answers 返回第 1 项的完整简答。');
+          trace(source, result.requestId + ' | ' + item.correction, 'WARN');
+          if (attempt >= MAX_ANSWER_REQUESTS) item.issue = item.correction;
+        } else item.answer = [answer];
+        return;
+      }
       if (program) {
         const { values, issue } = workTextAnswers(result, data.answerSlots, question);
         const className = data.mode === 'file' && values?.[0]?.match(/\b(?:class|interface|enum|record)\s+([\p{L}\p{N}_$]+)/u)?.[1];
@@ -4055,14 +4112,26 @@
       alphaIncomplete(run, item, doc?.issue || '代码编辑器或提交按钮尚未就绪');
       return;
     }
-    if (!item.program) {
-      const images = [];
+    const images = [];
+    let stem;
+    if (!item.program || (!item.pending && !run.busy)) {
       const statement = root.querySelector('.exercise-content');
       if (!statement?.querySelector('.rich-content')) { alphaIncomplete(run, item, '题干尚未显示'); return; }
       const parts = [statement, ...root.querySelectorAll('.exercise-description,.task-description')]
         .map(node => secretElementText(node, null, true, images, true));
       if (parts.some(p => p.unknown || p.unreadableMedia)) { item.issue = '题面包含无法读取的材料'; return; }
-      const stem = parts.map(p => p.text).filter(Boolean).join('\n');
+      stem = parts.map(p => p.text).filter(Boolean).join('\n');
+      if (!stem) { alphaIncomplete(run, item, '题干尚未完整显示'); return; }
+      const signature = JSON.stringify([stem, images.map(image => image.source)]);
+      if (item.program && item.signature !== signature) {
+        run.drafts.delete(number);
+        item.manual = true;
+        alphaStatus(label + ' 题面已变化，停止使用上一份代码。');
+        return;
+      }
+      item.signature = signature;
+    }
+    if (!item.program) {
       const draft = !images.length && alphaPreparedDraft(run, item, doc, stem, current);
       if (item.manual) { alphaStatus(label + ' 代码已变更，保留当前编辑内容。'); return; }
       if (!draft && run.drafts.has(number) && !doc.code.trim()) {
@@ -4125,9 +4194,17 @@
           item.answer = previous;
           item.applied = true;
         } else {
-          if (item.attempts >= MAX_ANSWER_REQUESTS) { item.issue = '代码已达到本题复核上限'; return; }
+          if (item.attempts >= MAX_ANSWER_REQUESTS) {
+            if (!failedCode || restored.version === GM_info.script.version) {
+              item.issue = '当前版本已复核这份代码，不重复提交';
+              return;
+            }
+            item.upgradeReview = restored.id;
+            item.attempts = MAX_ANSWER_REQUESTS - 1;
+            trace('AlphaCoding 复核', label + ' 旧版代码与当前题目一致，本次升级仅追加一次复核');
+          }
           item.lastCode = previous;
-          item.feedback = safeReportText(feedback || '答题卡显示上次提交未通过，请结合题目和样例纠正。').slice(0, 1500);
+          item.feedback = alphaProgramFeedback(root, feedback);
         }
         trace('AlphaCoding 复核', label + ' 已核对上次提交的代码与写入位置');
       }
@@ -4140,7 +4217,7 @@
       const data = { type: '编程', stem,
         mode: layout.mode, file: doc.file, template, answerSlots: doc.sections.map((_, i) => i + 1) };
       if (doc.file.endsWith('.java')) data.scopes = doc.sections.map(section => alphaJavaScope(doc.code, section));
-      item.program = { type: 'program', data, images, sections: layout.sections };
+      item.program = { type: 'program', data, images, sections: layout.sections, signature: item.signature };
       item.expected = doc.code;
       const description = { file: '整份文件', classBody: '类体补全', methods: '构造器或方法体', slots: '方法内的补全位置', blocks: '标记区' }[layout.mode];
       trace('AlphaCoding 编辑器', label + ' · ' + description + ' · ' + doc.sections.length + ' 个写入区');
@@ -4160,9 +4237,7 @@
         return;
       }
       if (item.attempts >= MAX_ANSWER_REQUESTS) { item.issue = '代码仍未通过检查'; return; }
-      const detail = [...root.querySelectorAll('.feedback-content .per-feedback-detail,.exercise-console')]
-        .filter(visible).map(el => el.innerText.trim()).filter(Boolean).join('\n');
-      item.feedback = safeReportText(feedback + '\n' + detail).slice(0, 1500);
+      item.feedback = alphaProgramFeedback(root, feedback);
       item.lastCode = item.answer;
       item.pending = item.answer = null;
       item.applied = false;
@@ -4190,6 +4265,93 @@
       scheduleInspection();
       return;
     }
+    alphaSubmit(run, item, button, feedback);
+  }
+
+  function alphaProgramFeedback(root, feedback) {
+    const detail = [...root.querySelectorAll('.feedback-content .per-feedback-detail,.exercise-console')]
+      .filter(visible).map(el => el.innerText.trim()).filter(Boolean).join('\n');
+    return safeReportText([feedback, detail].filter(Boolean).join('\n') ||
+      '答题卡显示上次未通过，页面无具体错误。核对题目、输入输出样例、边界值及格式，只有找到改进时才返回修正代码。').slice(0, 1500);
+  }
+
+  function alphaShortEditor(root) {
+    const selector = '.answer .markdown-editor .codemirror-editor .CodeMirror';
+    const wrappers = [...root.querySelectorAll(selector)].filter(visible);
+    if (wrappers.length !== 1) return;
+    let editor = wrappers[0].CodeMirror;
+    if (!editor) {
+      const nodes = [...pageWindow(document).document.querySelectorAll('.exercise-task-answer .render_box ' + selector)].filter(visible);
+      if (nodes.length === 1) editor = nodes[0].CodeMirror;
+    }
+    return editor?.getValue && editor.replaceRange && editor.posFromIndex ? editor : null;
+  }
+
+  function alphaShortAnswer(run, item, question, current) {
+    const label = '第 ' + item.number + ' 题';
+    const feedback = item.root.querySelector('.check-result-status')?.innerText.trim() || '';
+    const button = item.root.querySelector('.controls button');
+    const checking = /检查中|正在检查|判题中|正在判题/.test(feedback);
+    if (item.pending) {
+      if (checking) item.pending.checking = true;
+      if (alphaRateRejected(item, button, feedback)) return;
+      const changed = item.pending.checking || feedback !== item.pending.feedback;
+      const newlyFailed = !item.wasFailed && current.classList.contains('status-unPass');
+      if (!checking && !/待批阅|待批改/.test(feedback) &&
+          (newlyFailed || (changed && /作答错误|回答错误|未通过/.test(feedback)))) {
+        if (item.once || item.attempts >= MAX_ANSWER_REQUESTS) { item.issue = '简答题未通过，已停止复核'; return; }
+        item.lastCode = item.answer;
+        item.feedback = safeReportText(feedback).slice(0, 1000);
+        item.answer = item.pending = null;
+        item.applied = false;
+        item.correction = null;
+      } else {
+        if (Date.now() - item.pending.at >= 30000) item.issue = '简答题已点击提交，答题卡尚未确认，不重复提交';
+        else alphaStatus(label + ' 简答已提交，等待答题卡确认。');
+        return;
+      }
+    }
+    if (checking || /作答正确|待批阅|待批改|已提交/.test(feedback)) {
+      alphaIncomplete(run, item, '等待简答题判定结果');
+      return;
+    }
+    const editor = alphaShortEditor(item.root);
+    if (!editor || editor.getOption('readOnly') || !visible(button)) {
+      alphaIncomplete(run, item, '简答题编辑器或提交按钮尚未就绪');
+      return;
+    }
+    item.loadingSince = null;
+    const value = editor.getValue('\n');
+    if (item.expected == null) {
+      // 新题标题可能先更新，编辑器仍保留上一题的内容。等它清空，不能覆盖已有答案。
+      if (answerText(value)) { alphaStatus(label + ' 保留已有简答，等待你确认。'); return; }
+      item.once = feedback.includes('只可提交一次');
+      item.expected = value;
+    }
+    if (item.manual || value !== item.expected) {
+      item.manual = true;
+      alphaStatus(label + ' 保留已有简答，等待你确认。');
+      return;
+    }
+    if (run.busy || Date.now() < item.retryAt) return;
+    if (!item.answer) {
+      if (item.lastCode && !autoSubmitEnabled()) { alphaStatus(label + ' 简答未通过，请手动核对。'); return; }
+      alphaStart(run, item, question);
+      return;
+    }
+    if (!item.applied) {
+      editor.replaceRange(item.answer[0], editor.posFromIndex(0), editor.posFromIndex(value.length), '+input');
+      item.expected = item.answer[0];
+      if (editor.getValue('\n') !== item.expected) {
+        item.issue = '简答题编辑器回读不一致，未提交';
+        return;
+      }
+      item.applied = true;
+      // 等待页面处理 CodeMirror change 事件，下一轮核对题面、全文和开关。
+      scheduleInspection();
+      return;
+    }
+    item.wasFailed = current.classList.contains('status-unPass');
     alphaSubmit(run, item, button, feedback);
   }
 
@@ -4295,8 +4457,10 @@
       alphaStatus('等待 AlphaCoding 加载当前题目。');
       return;
     }
-    // 网站先更新 current，再异步替换以资源 ID 为 key 的组件。旧节点消失前不能套用新题号。
-    if (run.item && run.item.number !== number && run.item.root === root) {
+    const identity = alphaIdentity(root, number);
+    const reused = run.item && run.item.number !== number && run.item.root === root;
+    if (identity.matches === false || (reused && (!identity.matches || run.item.title === identity.title))) {
+      if (identity.matches === false) traceState('AlphaCoding 切题', '第 ' + number + ' 题题面与作业列表不符，等待同步');
       alphaStatus(`等待第 ${number} 题加载。`);
       return;
     }
@@ -4304,10 +4468,15 @@
       run.count = buttons.length;
       alphaPeers?.postMessage({ path, count: run.count, join: true });
     }
-    if (run.item?.root !== root) {
+    if (run.item?.root !== root || reused) {
       releaseAlphaItem(run.item);
-      run.item = { number, root, attempts: 0, wrong: [], retryAt: 0 };
+      run.item = { number, root, title: identity.title, attempts: 0, wrong: [], retryAt: 0 };
       run.moving = null;
+    }
+    if (!run.item.title) run.item.title = identity.title;
+    if (run.item.title && run.item.title !== identity.title) {
+      alphaStatus('第 ' + number + ' 题标题正在变化，暂不写入或提交。');
+      return;
     }
     if (run.resume) {
       const saved = run.resume;
@@ -4386,13 +4555,14 @@
     }
     const question = readAlphaQuestion(root);
     if (!question) {
-      alphaIncomplete(run, item, root.querySelector('.choice-options-list') ? '题干或选项内容不完整' : '未找到可识别的选项控件');
+      alphaIncomplete(run, item, root.matches('.exercise-short-answer') ? '简答题题干尚未完整显示'
+        : root.querySelector('.choice-options-list') ? '题干或选项内容不完整' : '题型或答题控件尚未就绪');
       return;
     }
-    item.loadingSince = null;
+    if (question.type !== 'short') item.loadingSince = null;
     if (!alphaOwnQuestion(run, item)) return;
     if (item.signature && item.signature !== question.signature) {
-      if (item.applied || item.pending || item.manual || alphaSelected(question).length || item.attempts >= MAX_ANSWER_REQUESTS) {
+      if (item.applied || item.pending || item.manual || (question.choices && alphaSelected(question).length) || item.attempts >= MAX_ANSWER_REQUESTS) {
         alphaStatus(`第 ${number} 题内容发生变化，保留当前作答，等待核对。`);
         return;
       }
@@ -4402,6 +4572,11 @@
       trace('AlphaCoding 复查', `第 ${number} 题内容已更新，重新读取题目`);
     }
     item.signature = question.signature;
+    if (question.type === 'short') {
+      try { alphaShortAnswer(run, item, question, current); }
+      catch (error) { item.issue = '简答题编辑器处理失败（' + error.name + '），保留当前内容'; }
+      return;
+    }
     alphaAnswer(run, item, question, current);
   }
 

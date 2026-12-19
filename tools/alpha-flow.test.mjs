@@ -11,7 +11,8 @@ const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaS
   'programSections', 'alphaInputGap', 'alphaProgramLayout', 'alphaWriteProgram', 'alphaEditKey', 'alphaRememberEdit', 'alphaRestoreEdit',
   'alphaPreparedDraft', 'alphaJavaParts', 'alphaJavaMask', 'alphaJavaScope', 'alphaJavaIssue',
   'alphaMisplacedMembers', 'alphaApplyRepair', 'alphaHasJavaDeclaration',
-  'appendAlphaSource', 'safeReportText', 'alphaProgramEditor']
+  'appendAlphaSource', 'safeReportText', 'alphaProgramEditor', 'alphaIdentity', 'alphaClaimReview',
+  'readAlphaQuestion', 'alphaShortAnswer', 'alphaShortEditor', 'answerText']
   .map(name => {
     const start = source.indexOf('  function ' + name + '(');
     assert.ok(start >= 0, name);
@@ -34,7 +35,7 @@ function scenario() {
     ALPHA_RESUME: 'resume', sessionStorage: {
       setItem(k, v) { this[k] = v; }, getItem(k) { return this[k]; }, removeItem(k) { delete this[k]; },
     },
-    MAX_ANSWER_REQUESTS: 3, alphaPeers: { postMessage() {} },
+    MAX_ANSWER_REQUESTS: 3, alphaPeers: { postMessage() {} }, GM_info: { script: { version: 'test' } },
     GM_setValue: (name, value) => { ctx[name] = value; }, GM_getValue: (name, fallback) => ctx[name] ?? fallback,
     secretMd5: text => createHash('md5').update(text).digest('hex'),
     autoSubmitEnabled: () => ctx.auto, auto: true, usable: el => !el.disabled,
@@ -523,6 +524,96 @@ test('a retry after reload requires the identical file, code, task, number and s
   assert.equal(ctx.alphaRestoreEdit(run, { number: '2' }, doc, data.stem), undefined);
   ctx.time += 86400000;
   assert.equal(ctx.alphaRestoreEdit(run, item, doc, data.stem), undefined);
+});
+
+test('the task number determines which title is valid even when other titles repeat', () => {
+  const { ctx } = scenario();
+  const rows = ['Parity', 'Sign', 'Parity'].map((textContent, i) => ({
+    textContent, previousElementSibling: { textContent: (i + 1) + '. ' },
+  }));
+  const root = { querySelector: () => ({ textContent: ' Parity ' }),
+    ownerDocument: { querySelectorAll: () => [{ querySelectorAll: () => rows }] } };
+  assert.equal(ctx.alphaIdentity(root, '1').matches, true);
+  assert.equal(ctx.alphaIdentity(root, '2').matches, false);
+  assert.equal(ctx.alphaIdentity(root, '3').matches, true);
+  assert.equal(ctx.alphaIdentity(root, '4').matches, null);
+});
+
+test('an unchanged failed edit at the old limit gets at most one review per upgrade', () => {
+  const { ctx } = scenario();
+  ctx.alphaProgramEdits = [{ id: 'legacy', at: ctx.time, attempts: 3 }, { id: 'partial', at: ctx.time, attempts: 2 },
+    { id: 'expired', at: ctx.time - 86400000, attempts: 3 }];
+  for (const id of ['unknown', 'partial', 'expired']) assert.equal(ctx.alphaClaimReview(id), false);
+  assert.equal(ctx.alphaClaimReview('legacy'), true);
+  assert.equal(ctx.alphaClaimReview('legacy'), false);
+  assert.equal(ctx.alphaProgramEdits[0].version, ctx.GM_info.script.version);
+});
+
+function shortScenario() {
+  const state = scenario();
+  const { ctx, item, run, button } = state;
+  const area = { text: '', writes: 0, feedback: '', failed: false, requests: 0 };
+  const editor = {
+    getValue: () => area.text, getOption: () => false, posFromIndex: n => n,
+    replaceRange(text, start, end) { area.writes++; area.text = area.text.slice(0, start) + text + area.text.slice(end); },
+  };
+  const content = { textContent: 'Explain why.', querySelector: () => ({}) };
+  Object.assign(item.root, {
+    matches: selector => selector === '.exercise-short-answer',
+    querySelectorAll: selector => selector.includes('.markdown-editor') ? [{ CodeMirror: editor }] : [],
+    querySelector: selector => ({
+      '.exercise-type-name': { innerText: '简答题' }, '.exercise-title': { innerText: 'A question' },
+      '.exercise-content': content, '.check-result-status': { innerText: area.feedback }, '.controls button': button,
+    })[selector],
+  });
+  ctx.visible = Boolean;
+  ctx.secretElementText = node => ({ text: node.textContent });
+  ctx.alphaStart = () => { area.requests++; };
+  const question = ctx.readAlphaQuestion(item.root);
+  const current = { classList: { contains: () => area.failed } };
+  const tick = () => ctx.alphaShortAnswer(run, item, question, current);
+  return { ...state, area, question, tick };
+}
+
+test('short answers use the Markdown document and check it again before a single submission', () => {
+  const { area, question, tick, clicks, item } = shortScenario();
+  assert.equal(question.type, 'short');
+  assert.equal(question.data.stem, 'A question\nExplain why.');
+  assert.equal(question.data.answerSlots[0], 1);
+  tick();
+  assert.equal(area.requests, 1);
+  item.answer = ['Line one\nLine two'];
+  tick();
+  assert.equal(area.text, item.answer[0]);
+  assert.equal(clicks.length, 0);
+  tick();
+  tick();
+  assert.equal(clicks.length, 1);
+  assert.equal(area.writes, 1);
+  area.feedback = '检查中';
+  tick();
+  area.feedback = '作答错误';
+  tick();
+  assert.equal(area.requests, 2);
+  assert.equal(item.lastCode[0], area.text);
+  assert.equal(clicks.length, 1);
+});
+
+test('short answers preserve existing text, manual edits and an auto-submit switch changed after filling', () => {
+  for (const when of ['before', 'during', 'after', 'off']) {
+    const { area, item, ctx, tick, clicks } = shortScenario();
+    if (when === 'before') area.text = 'mine';
+    tick();
+    if (when === 'during') area.text = 'mine';
+    item.answer = ['generated'];
+    tick();
+    if (when === 'after') area.text = 'mine';
+    if (when === 'off') ctx.auto = false;
+    tick();
+    assert.equal(area.text, when === 'off' ? 'generated' : 'mine');
+    assert.equal(area.requests, when === 'before' ? 0 : 1);
+    assert.equal(clicks.length, 0);
+  }
 });
 
 test('export reads the full active document and masks credentials, even in read-only mode', () => {
