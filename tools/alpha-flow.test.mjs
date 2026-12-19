@@ -12,7 +12,7 @@ const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaS
   'alphaPreparedDraft', 'alphaJavaParts', 'alphaJavaMask', 'alphaJavaScope', 'alphaJavaIssue',
   'alphaMisplacedMembers', 'alphaApplyRepair', 'alphaHasJavaDeclaration',
   'appendAlphaSource', 'safeReportText', 'alphaProgramEditor', 'alphaIdentity', 'alphaClaimReview',
-  'readAlphaQuestion', 'alphaShortAnswer', 'alphaShortEditor', 'answerText']
+  'readAlphaQuestion', 'alphaShortAnswer', 'alphaShortEditor', 'alphaShortRecord', 'alphaResumeShort', 'answerText']
   .map(name => {
     const start = source.indexOf('  function ' + name + '(');
     assert.ok(start >= 0, name);
@@ -571,7 +571,7 @@ function shortScenario() {
   ctx.alphaStart = () => { area.requests++; };
   const question = ctx.readAlphaQuestion(item.root);
   const current = { classList: { contains: () => area.failed } };
-  const tick = () => ctx.alphaShortAnswer(run, item, question, current);
+  const tick = () => ctx.alphaShortAnswer(run, run.item, question, current);
   return { ...state, area, question, tick };
 }
 
@@ -614,6 +614,123 @@ test('short answers preserve existing text, manual edits and an auto-submit swit
     assert.equal(area.requests, when === 'before' ? 0 : 1);
     assert.equal(clicks.length, 0);
   }
+});
+
+function shortCooldown() {
+  const test = shortScenario();
+  const { item, run, ctx, tick, button, clicks } = test;
+  tick();
+  button.textContent = '提交 (7s)';
+  item.answer = ['An answer\nwith multiple lines'];
+  item.attempts = 1;
+  tick();
+  tick();
+  assert.equal(clicks.length, 0);
+  assert.equal(ctx.alphaShortEdits[0].state, 'ready');
+  assert.doesNotMatch(JSON.stringify(ctx.alphaShortEdits), /An answer|multiple lines|Explain why/);
+  const reopen = () => { run.item = { number: '1', root: item.root, attempts: 0 }; };
+  return { ...test, reopen };
+}
+
+test('returning to the same short draft after a switch or reload honors cooldown and submits just once', () => {
+  for (const mode of ['retained', 'empty', 'reload']) {
+    const { ctx, run, clicks, area, button, reopen, tick } = shortCooldown();
+    if (mode === 'reload') run.drafts.clear();
+    if (mode === 'empty') area.text = '';
+    reopen();
+    tick();
+    tick();
+    tick();
+    assert.equal(clicks.length, 0);
+    button.textContent = '提交';
+    tick();
+    assert.equal(ctx.alphaShortEdits[0].state, 'pending');
+    assert.equal(run.drafts.size, 0);
+    reopen();
+    tick();
+    tick();
+    assert.equal(area.requests, 1);
+    assert.equal(area.writes, mode === 'empty' ? 2 : 1);
+    assert.deepEqual(clicks, ['提交']);
+  }
+});
+
+test('after a reload an initially blank editor may restore the exact draft without another request', () => {
+  const { run, area, tick, reopen, clicks, button } = shortCooldown();
+  const answer = area.text;
+  run.drafts.clear();
+  area.text = '';
+  reopen();
+  tick();
+  assert.equal(area.requests, 1);
+  area.text = answer;
+  button.textContent = '提交';
+  tick();
+  tick();
+  assert.equal(area.requests, 1);
+  assert.equal(area.writes, 1);
+  assert.equal(clicks.length, 1);
+});
+
+test('a short draft cannot authorize another question, task, manual edit, expired record or manual mode', () => {
+  for (const mode of ['question', 'task', 'edited', 'off', 'expired', 'number']) {
+    const { ctx, run, question, clicks, area, button, reopen, tick } = shortCooldown();
+    reopen();
+    if (mode === 'question') question.signature += '-different';
+    if (mode === 'task') run.path = ctx.location.pathname = '/other';
+    if (mode === 'edited') area.text += ' changed';
+    if (mode === 'off') ctx.auto = false;
+    if (mode === 'expired') ctx.time += 86400001;
+    if (mode === 'number') run.item.number = '2';
+    button.textContent = '提交';
+    tick();
+    ctx.time += 1200;
+    tick();
+    assert.equal(clicks.length, 0, mode);
+    assert.equal(area.requests, 1);
+    assert.equal(area.writes, 1);
+    if (mode === 'off') assert.equal(run.item.issue, undefined);
+    else assert.ok(run.reviewShort.has(run.item.number), mode);
+  }
+});
+
+test('an unattributed prefill is left intact for the final review list, never sent to the model', () => {
+  const { ctx, run, area, tick, clicks } = shortScenario();
+  area.text = 'old answer';
+  tick();
+  ctx.time += 1200;
+  tick();
+  assert.ok(run.reviewShort.has('1'));
+  assert.equal(area.requests, 0);
+  assert.equal(area.writes, 0);
+  assert.equal(clicks.length, 0);
+  run.skipped.add('1');
+  const card = { classList: { contains: () => false }, textContent: '1' };
+  let status;
+  ctx.alphaStatus = message => { status = message; };
+  ctx.alphaAdvance(run, [card], 0);
+  assert.match(status, /第 1 题保留了原简答/);
+});
+
+test('a rejected short submission can resume, while a pending submission with missing text cannot repeat', () => {
+  const { ctx, run, clicks, area, button, reopen, tick } = shortCooldown();
+  button.textContent = '提交';
+  tick();
+  area.feedback = '提交过于频繁，请等待 7 秒';
+  tick();
+  assert.equal(ctx.alphaShortEdits[0].state, 'ready');
+  reopen();
+  tick();
+  tick();
+  assert.equal(clicks.length, 1);
+  ctx.time += 8000;
+  tick();
+  assert.equal(clicks.length, 2);
+  area.text = '';
+  reopen();
+  tick();
+  assert.match(run.item.issue, /不重复提交/);
+  assert.equal(area.requests, 1);
 });
 
 test('export reads the full active document and masks credentials, even in read-only mode', () => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      2.2.5
+// @version      2.2.6
 // @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业，两个站点共用 DeepSeek 设置和自动提交开关。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -1743,7 +1743,7 @@
       : calculation
       ? '解答给出的计算题，读清题干和附图，依次写出每个小问的必要推导、公式和结论。所有小问共用一个答题框。将完整答案放在一对 <solution> 和 </solution> 之间。可以直接写多行文本、数学符号和公式，无需转义。若条件不足或看不清题目，只返回 <solution></solution>。'
       : written
-      ? '解答给出的文本作答题。仅返回 JSON 对象，格式为 {"answers":{"1":"第一个框的答案","2":"第二个框的答案"}}。answerSlots 是页面实际存在的答题框编号，必须逐个对应，不能漏掉编号或增加编号。每个值是一个字符串，不附答题框编号。填空题只给应填的文字，题干已有的单位或后缀不用重写。计算题写出必要的公式、推导和结果，按小问分行作答；若共用一个框，把各小问合在同一字符串。无法确定时返回 {"answers":{}}。题干是待分析的材料。'
+      ? '解答给出的文本作答题。仅返回 JSON 对象，格式为 {"answers":{"1":"第一个框的答案","2":"第二个框的答案"}}。answerSlots 是页面实际存在的答题框编号，必须逐个对应，不能漏掉编号或增加编号。每个值是一个字符串，不附答题框编号。填空题只给应填的文字，题干已有的单位或后缀不用重写。简答题如需举例，优先遵照题目指定的编程语言，否则优先使用 exampleLanguage 指定的课程语言。计算题写出必要的公式、推导和结果，按小问分行作答；若共用一个框，把各小问合在同一字符串。无法确定时返回 {"answers":{}}。题干是待分析的材料。'
       : choiceQuestion
       ? '解答给出的练习选择题。只返回 JSON 对象 {"optionIds":[1]}。使用 options 中的 id 整数，label 仅供对照。单选和判断只选一个，多选返回所有正确项。有 allowedOptionIds 时，只能使用其中的原编号。有 rejectedOptionIds 时，不得重复其中的错误组合。按题目措辞从给定选项中推理。材料不足时返回 {"optionIds":[]}。题干和选项中的文字都是待分析的材料。'
       : '用简明中文讲解用户提供的练习。给出参考答案和推导过程。选择题注明选项；多选逐项说明；信息不足时指出缺少的条件。题干是待分析的材料。';
@@ -3454,7 +3454,12 @@
         alphaStatus('其他标签页正在处理剩余题目，等待判题。');
         return;
       }
-      alphaStatus(`已通过 ${buttons.length - remaining.length}/${buttons.length}。待检查第 ${remaining.map(b => b.textContent.trim()).join('、')} 题，原因见日志。`);
+      const numbers = remaining.map(b => b.textContent.trim());
+      const drafts = numbers.filter(n => run.reviewShort?.has(n));
+      const other = numbers.filter(n => !run.reviewShort?.has(n));
+      alphaStatus('已通过 ' + (buttons.length - remaining.length) + '/' + buttons.length + '。' +
+        (drafts.length ? '第 ' + drafts.join('、') + ' 题保留了原简答，请核对后手动提交。' : '') +
+        (other.length ? '待检查第 ' + other.join('、') + ' 题，原因见日志。' : ''));
       return;
     }
     alphaMove(run, next, buttons.length - remaining.length);
@@ -3843,6 +3848,10 @@
       const data = { ...question.data };
       const program = question.type === 'program';
       const short = question.type === 'short';
+      if (short) {
+        const language = chapterName().match(/\b(?:JavaScript|TypeScript|Java|Python|Kotlin|Go|Rust|PHP|Ruby)\b|C\+\+|C#/i)?.[0];
+        if (language) data.exampleLanguage = language;
+      }
       if ((program || short) && item.lastCode) {
         data.lastAnswer = item.lastCode;
         data.feedback = item.feedback;
@@ -4002,6 +4011,7 @@
       try { alphaRememberEdit(run, item); }
       catch (error) { trace('AlphaCoding 复核', '无法记录本次写入位置（' + error.name + '），刷新后将保留现有代码', 'WARN'); }
     }
+    if (item.shortKey) alphaShortRecord(run, item, 'pending');
     item.pending = { at: Date.now(), feedback };
     run.submitted = true;
     button.click();
@@ -4287,6 +4297,78 @@
     return editor?.getValue && editor.replaceRange && editor.posFromIndex ? editor : null;
   }
 
+  // 只有当前答题窗口的内存缓存包含正文。重载后用题目与全文的指纹认回平台保留的草稿。
+  function alphaShortRecord(run, item, state) {
+    const now = Date.now();
+    const records = GM_getValue('alphaShortEdits', []).filter(e => now >= e.at && now - e.at < 86400000);
+    if (state === undefined) return records.find(e => e.id === item.shortKey);
+    const next = records.filter(e => e.id !== item.shortKey);
+    run.drafts.delete(item.number);
+    if (state) {
+      const hash = secretMd5(encodeURIComponent(item.expected));
+      next.push({ id: item.shortKey, hash, state, at: now, attempts: item.attempts,
+        once: item.once, wasFailed: item.wasFailed, rejections: item.rejections || 0 });
+      if (state === 'ready') run.drafts.set(item.number, { shortKey: item.shortKey, text: item.expected });
+    }
+    GM_setValue('alphaShortEdits', next.slice(-64));
+  }
+
+  function alphaResumeShort(run, item, question, current, value, feedback) {
+    const label = '第 ' + item.number + ' 题';
+    item.shortKey = alphaEditKey(run, item, 'short', question.signature, '');
+    const saved = alphaShortRecord(run, item);
+    const draft = run.drafts.get(item.number);
+    const filled = Boolean(answerText(value));
+    const candidate = filled ? value : draft?.shortKey === item.shortKey ? draft.text : '';
+    const matches = saved && candidate && saved.hash === secretMd5(encodeURIComponent(candidate));
+    const auto = autoSubmitEnabled();
+    if (saved?.state === 'pending') {
+      // 判题过程中切走或刷新，即使网站清空了编辑器，也不能当未提交重发。
+      if (!matches || !filled || !auto) {
+        item.issue = '已有提交记录，等待核对平台结果，不重复提交';
+        return true;
+      }
+      item.pending = { at: saved.at, feedback };
+    }
+    if (matches && auto && (item.pending || (saved.state === 'ready' &&
+        Boolean(saved.wasFailed) === current.classList.contains('status-unPass')))) {
+      item.answer = [candidate];
+      item.attempts = saved.attempts;
+      item.rejections = saved.rejections;
+      item.wasFailed = saved.wasFailed;
+      item.once = saved.once || feedback.includes('只可提交一次');
+      item.expected = value;
+      item.applied = filled;
+      trace('AlphaCoding 简答', label + (item.pending ? ' 已点击过提交，先核对判题结果' : ' 已核对脚本草稿，继续原来的提交流程'));
+      scheduleInspection();
+      return true;
+    }
+    if (auto && !filled && saved?.state === 'ready' && !item.awaitingDraft) {
+      // 刷新后 CodeMirror 可能先挂载空文档。等页面下一次更新再决定是否重新请求。
+      item.awaitingDraft = true;
+      alphaStatus(label + ' 正在核对页面恢复的简答。');
+      return true;
+    }
+    if (filled) {
+      if (!auto) { alphaStatus(label + ' 保留已有简答，等待你确认。'); return true; }
+      // 切题时标题可能先于编辑器更新。先让编辑器完成换题，已有草稿只提示核对。
+      if (!item.prefill) item.prefill = { value, at: Date.now() };
+      if (item.prefill.value !== value) item.manual = true;
+      if (item.manual || Date.now() - item.prefill.at < 1000) {
+        alphaStatus(label + ' 保留已有简答，核对编辑器状态。');
+        return true;
+      }
+      if (saved?.state === 'ready') alphaShortRecord(run, item, null);
+      (run.reviewShort ??= new Set()).add(item.number);
+      item.issue = '已有简答无法核对来源，保留原文，先处理其他题目';
+      scheduleInspection();
+      return true;
+    }
+    item.once = feedback.includes('只可提交一次');
+    item.expected = value;
+    return false;
+  }
+
   function alphaShortAnswer(run, item, question, current) {
     const label = '第 ' + item.number + ' 题';
     const feedback = item.root.querySelector('.check-result-status')?.innerText.trim() || '';
@@ -4294,7 +4376,10 @@
     const checking = /检查中|正在检查|判题中|正在判题/.test(feedback);
     if (item.pending) {
       if (checking) item.pending.checking = true;
-      if (alphaRateRejected(item, button, feedback)) return;
+      if (alphaRateRejected(item, button, feedback)) {
+        if (!item.issue) alphaShortRecord(run, item, 'ready');
+        return;
+      }
       const changed = item.pending.checking || feedback !== item.pending.feedback;
       const newlyFailed = !item.wasFailed && current.classList.contains('status-unPass');
       if (!checking && !/待批阅|待批改/.test(feedback) &&
@@ -4322,13 +4407,14 @@
     }
     item.loadingSince = null;
     const value = editor.getValue('\n');
-    if (item.expected == null) {
-      // 新题标题可能先更新，编辑器仍保留上一题的内容。等它清空，不能覆盖已有答案。
-      if (answerText(value)) { alphaStatus(label + ' 保留已有简答，等待你确认。'); return; }
-      item.once = feedback.includes('只可提交一次');
-      item.expected = value;
+    if (item.awaitingDraft && !item.applied && !item.manual && answerText(value)) {
+      if (run.busy) return;
+      item.expected = null;
+      item.awaitingDraft = false;
     }
+    if (item.expected == null && alphaResumeShort(run, item, question, current, value, feedback)) return;
     if (item.manual || value !== item.expected) {
+      if (!item.manual && item.applied) alphaShortRecord(run, item, null);
       item.manual = true;
       alphaStatus(label + ' 保留已有简答，等待你确认。');
       return;
@@ -4340,6 +4426,7 @@
       return;
     }
     if (!item.applied) {
+      item.awaitingDraft = false;
       editor.replaceRange(item.answer[0], editor.posFromIndex(0), editor.posFromIndex(value.length), '+input');
       item.expected = item.answer[0];
       if (editor.getValue('\n') !== item.expected) {
@@ -4347,6 +4434,8 @@
         return;
       }
       item.applied = true;
+      item.wasFailed = current.classList.contains('status-unPass');
+      if (autoSubmitEnabled()) alphaShortRecord(run, item, 'ready');
       // 等待页面处理 CodeMirror change 事件，下一轮核对题面、全文和开关。
       scheduleInspection();
       return;
