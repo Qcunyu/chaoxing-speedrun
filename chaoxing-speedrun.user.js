@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      2.4
+// @version      2.4.1
 // @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业与单题模式试卷，两个站点共用 DeepSeek 设置和自动提交开关。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
@@ -4575,6 +4575,12 @@
 
   function alphaMockEntry(q, raw) {
     const stem = q.question;
+    if (['single-choice', 'judgment', 'multiple-choice'].includes(q.type)) {
+      const options = q.examineeOptions?.map(o => o.title);
+      // 成绩里选项的 isCorrect 可能全是 false。只采用本题公开的参考正文。
+      const answers = (Array.isArray(raw) ? raw : [raw]).map(a => a?.content);
+      return { type: q.type === 'multiple-choice' ? 'checkbox' : 'radio', stem, options, answers };
+    }
     if (q.type === 'short-answer') return { type: 'short', stem, answer: raw?.answer };
     const sub = q.subQuestion;
     if (q.type !== 'programming' || sub?.lang !== 'java') return;
@@ -4620,23 +4626,37 @@
     return { items, rows };
   }
 
+  function alphaOptionTexts(values) {
+    if (!Array.isArray(values) || !values.length || values.some(v => typeof v !== 'string' || !v.trim())) return;
+    const texts = values.map(v => alphaMockKey('', v).slice(1));
+    if (texts.every(Boolean) && new Set(texts).size === texts.length) return texts;
+  }
+
   // 从成绩 JSON 白名单提取，绝不持久化整份响应、账户、试卷编号或考生作答。
   function alphaMockBank(items) {
     const index = new Map();
     for (const entry of items) {
       if (!entry) continue;
       const { type, stem, answer, file, starter } = entry;
-      if (typeof stem !== 'string' || !stem.trim() || typeof answer !== 'string' || !answer.trim()
-          || stem.length > 30000 || answer.length > 60000) continue;
-      const value = { type, stem, answer };
-      if (type === 'program') {
-        if (typeof starter !== 'string' || starter.length > 60000 || !file || starter === answer) continue;
-        const name = alphaJavaName(answer);
-        if (!name || name + '.java' !== file) continue;
-        Object.assign(value, { file, starter });
-      } else if (type !== 'short') continue;
-      const key = alphaMockKey(type, stem);
-      if (index.has(key) && index.get(key)?.answer !== answer) index.set(key, null);
+      if (typeof stem !== 'string' || !stem.trim() || stem.length > 30000) continue;
+      const value = { type, stem };
+      if (type === 'radio' || type === 'checkbox') {
+        const options = alphaOptionTexts(entry.options), answers = alphaOptionTexts(entry.answers);
+        if (!options || options.length < 2 || !answers || (type === 'radio' && answers.length !== 1)
+            || !answers.every(a => options.includes(a))) continue;
+        Object.assign(value, { options: options.sort(), answers: answers.sort() });
+      } else {
+        if (typeof answer !== 'string' || !answer.trim() || answer.length > 60000) continue;
+        value.answer = answer;
+        if (type === 'program') {
+          if (typeof starter !== 'string' || starter.length > 60000 || !file || starter === answer) continue;
+          const name = alphaJavaName(answer);
+          if (!name || name + '.java' !== file) continue;
+          Object.assign(value, { file, starter });
+        } else if (type !== 'short') continue;
+      }
+      const key = JSON.stringify([alphaMockKey(type, stem), value.options, value.file, value.starter]);
+      if (index.has(key) && JSON.stringify(index.get(key)) !== JSON.stringify(value)) index.set(key, null);
       else index.set(key, value);
     }
     return [...index.values()].filter(Boolean);
@@ -4649,7 +4669,8 @@
     const count = () => {
       const items = GM_getValue(MOCK_KEY, []);
       const shorts = items.filter(v => v.type === 'short').length;
-      el('count').textContent = '本机参考 · 简答 ' + shorts + ' 道 · Java ' + (items.length - shorts) + ' 道';
+      const programs = items.filter(v => v.type === 'program').length;
+      el('count').textContent = '本机参考 · 选择与判断 ' + (items.length - shorts - programs) + ' · 简答 ' + shorts + ' · Java ' + programs;
       el('clear').disabled = !items.length;
     };
     const viewResults = () => {
@@ -4770,12 +4791,21 @@
   }
 
   function alphaMockMatch(q) {
-    if (q.choices || q.images.length) return;
+    if (q.images.length) return;
     const key = alphaMockKey(q.type, q.data.stem);
-    const entry = GM_getValue(MOCK_KEY, []).find(e => e.type === q.type && alphaMockKey(e.type, e.stem) === key);
-    if (!entry) return;
-    if (q.type === 'short') return entry;
-    if (entry.file === q.data.file && entry.starter.replace(/\r\n?/g, '\n') === q.value) return entry;
+    const entries = GM_getValue(MOCK_KEY, []).filter(e => e.type === q.type && alphaMockKey(e.type, e.stem) === key);
+    if (!entries.length) return;
+    if (q.type === 'short') return entries[0];
+    if (q.choices) {
+      const current = alphaOptionTexts(q.data.options.map(o => o.body ?? o.text));
+      if (!current) return;
+      const entry = entries.find(e => e.options.length === current.length && current.every(s => e.options.includes(s)));
+      if (!entry) return;
+      const ids = current.flatMap((text, i) => entry.answers.includes(text) ? [i + 1] : []);
+      if (ids.length && ids.length === entry.answers.length) return { ids };
+      return;
+    }
+    return entries.find(e => e.file === q.data.file && e.starter.replace(/\r\n?/g, '\n') === q.value);
   }
 
   function readAlphaExam(view) {
@@ -4949,9 +4979,10 @@
         }
       }
       if (ref) {
-        item.answer = [ref.answer];
+        item.answer = ref.ids ?? [ref.answer];
         item.reference = true;
-        trace('AlphaCoding 单题卷', label + (q.type === 'short' ? ' 匹配本机简答，保留原文与格式' : ' 题干、文件名和初始模板均匹配'));
+        trace('AlphaCoding 单题卷', label + (ref.ids ? ' 按参考正文匹配当前选项'
+          : q.type === 'short' ? ' 匹配本机简答，保留原文与格式' : ' 题干、文件名和初始模板均匹配'));
       }
       item.signature = q.signature;
       item.expected = q.value;

@@ -12,7 +12,7 @@ const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaS
   'alphaPreparedDraft', 'alphaJavaParts', 'alphaJavaMask', 'alphaJavaScope', 'alphaJavaIssue',
   'alphaMisplacedMembers', 'alphaApplyRepair', 'alphaHasJavaDeclaration',
   'alphaMockKey', 'alphaMockEntry', 'alphaMockPaper', 'alphaScoreRow', 'alphaMockBank', 'alphaMockMatch',
-  'alphaJavaName', 'alphaExamLayout', 'alphaTargetFile',
+  'alphaJavaName', 'alphaExamLayout', 'alphaTargetFile', 'alphaOptionTexts',
   'appendAlphaSource', 'safeReportText', 'alphaProgramEditor', 'alphaIdentity', 'alphaClaimReview',
   'readAlphaQuestion', 'alphaShortAnswer', 'alphaShortEditor', 'alphaShortRecord', 'alphaResumeShort', 'answerText']
   .map(name => {
@@ -67,6 +67,26 @@ test('单题卷按题目标识关联参考，原样比较空白，区分空分�
   assert.equal(bank[0].answer, '  第一行\n');
   assert.doesNotMatch(JSON.stringify(bank), /token|private|examinee|resId/);
   assert.equal(ctx.alphaMockBank([...items, { ...items[0], answer: '不同' }]).length, 2);
+});
+
+test('错题使用正式参考正文重新定位，不依赖旧选项编号、原作答或 isCorrect 标志', () => {
+  const { ctx } = scenario();
+  const stem = '哪个单词表示蓝色？';
+  const q = { question: stem, type: 'single-choice', resId: 'r',
+    examineeOptions: [{ title: 'red', isChoose: true, isCorrect: false }, { title: 'blue', isCorrect: false }] };
+  const { items } = ctx.alphaMockPaper({ examQuestions: [{ examineeSectionQuestion: [q],
+    correctAnswers: [{ _id: 'r', answer: { content: 'blue\t' } }] }] });
+  ctx.MOCK_KEY = 'refs';
+  ctx.refs = ctx.alphaMockBank(items);
+  const match = (options, type = 'radio') => ctx.alphaMockMatch({ type, images: [], choices: true,
+    data: { stem, options: options.map(text => ({ text })) } })?.ids.join();
+  assert.equal(match(['blue', 'red']), '1');
+  assert.equal(match(['red', 'blue']), '2');
+  assert.equal(match(['blue', 'white']), undefined);
+  assert.equal(match(['blue', 'blue']), undefined);
+  assert.equal(match(['blue', 'red'], 'checkbox'), undefined);
+  ctx.refs = ctx.alphaMockBank([{ type: 'checkbox', stem, options: ['red', 'blue', 'green'], answers: ['blue', 'green'] }]);
+  assert.equal(match(['green', 'red', 'blue'], 'checkbox'), '1,3');
 });
 
 test('多类模板逐层识别成员和方法插入点，同一段的连续注释只算一次', () => {
