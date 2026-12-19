@@ -11,6 +11,8 @@ const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaS
   'programSections', 'alphaInputGap', 'alphaProgramLayout', 'alphaProgramData', 'alphaWriteProgram', 'alphaEditKey', 'alphaRememberEdit', 'alphaRestoreEdit',
   'alphaPreparedDraft', 'alphaJavaParts', 'alphaJavaMask', 'alphaJavaScope', 'alphaJavaIssue',
   'alphaMisplacedMembers', 'alphaApplyRepair', 'alphaHasJavaDeclaration',
+  'alphaMockKey', 'alphaMockEntry', 'alphaMockPaper', 'alphaScoreRow', 'alphaMockBank', 'alphaMockMatch',
+  'alphaJavaName', 'alphaExamLayout', 'alphaTargetFile',
   'appendAlphaSource', 'safeReportText', 'alphaProgramEditor', 'alphaIdentity', 'alphaClaimReview',
   'readAlphaQuestion', 'alphaShortAnswer', 'alphaShortEditor', 'alphaShortRecord', 'alphaResumeShort', 'answerText']
   .map(name => {
@@ -45,6 +47,58 @@ function scenario() {
   const submit = () => ctx.alphaSubmit(run, item, button, '');
   return { ctx, item, button, selected, clicks, run, submit };
 }
+
+test('单题卷按题目标识关联参考，原样比较空白，区分空分数、零分与正分', () => {
+  const { ctx } = scenario();
+  const records = ['  第一行\n', 'A\nB', 'C '].map((text, i) => ({
+    resId: 'r' + i, type: 'short-answer', question: '题' + i,
+    score: [null, '0.0', 2][i], isJudge: i !== 0, isArtificialScore: !i,
+    examineeAnswers: [{ answer: JSON.stringify({ text }) }],
+  }));
+  const refs = ['  第一行\n', 'A\r\nB', 'C'].map((answer, i) => ({ _id: 'r' + i, answer: { answer } }));
+  const { items, rows } = ctx.alphaMockPaper({ data: { examinee: { name: 'private' }, examQuestions: [
+    { examineeSectionQuestion: records, correctAnswers: refs.reverse() },
+  ] } });
+  assert.match(rows[0], /逐字相同.*分数为空.*未标记已判.*人工评分标记/);
+  assert.match(rows[1], /仅换行不同.*0.0 分/);
+  assert.match(rows[2], /内容不同.*2 分/);
+  items[0].token = 'private';
+  const bank = ctx.alphaMockBank(items);
+  assert.equal(bank[0].answer, '  第一行\n');
+  assert.doesNotMatch(JSON.stringify(bank), /token|private|examinee|resId/);
+  assert.equal(ctx.alphaMockBank([...items, { ...items[0], answer: '不同' }]).length, 2);
+});
+
+test('多类模板逐层识别成员和方法插入点，同一段的连续注释只算一次', () => {
+  const { ctx } = scenario();
+  const code = [
+    'interface Task { int run(); }', 'class Worker implements Task {', '    // TODO: 实现 run', '}',
+    'public class Start {', '    public static void main(String[] args) {', '        // 创建对象',
+    '        // 输出结果', '    }', '}',
+  ].join('\n');
+  const file = ctx.alphaJavaName(code) + '.java';
+  assert.equal(file, 'Start.java');
+  const plan = ctx.alphaExamLayout(code, file, '实现接口');
+  const data = ctx.alphaProgramData({ code, file, sections: plan.sections }, '实现接口', plan);
+  assert.equal(data.scopes.join(), 'class,method');
+  assert.equal(ctx.alphaJavaIssue(data, ['public int run(){return 7;}', 'System.out.println(new Worker().run());']), '');
+  assert.ok(ctx.alphaJavaIssue(data, ['return 7;', 'int run(){return 7;}']));
+  assert.equal(ctx.alphaExamLayout(code.replace('实现 run', '实现 run\n public int run(){return 1;}')
+    .replace('输出结果', '输出结果\n System.out.println(1);'), file, ''), null);
+});
+
+test('相同题目必须匹配 Java 文件及初始模板，不改已有内容，不猜多文件目标', () => {
+  const { ctx } = scenario();
+  const entry = { type: 'program', file: 'Entry.java', stem: '输出 "1"', starter: 'class Entry {}', answer: 'class Entry {int n;}' };
+  ctx.MOCK_KEY = 'refs';
+  ctx.refs = ctx.alphaMockBank([entry]);
+  const q = { type: 'program', images: [], data: { file: entry.file, stem: '输出 “1”' }, value: entry.starter };
+  assert.equal(ctx.alphaMockMatch(q).answer, entry.answer);
+  for (const change of [{ value: 'class Entry {int x;}' }, { images: [1] }, { data: { ...q.data, file: 'Other.java' } },
+    { data: { ...q.data, stem: '输出 “2”' } }]) assert.equal(ctx.alphaMockMatch({ ...q, ...change }), undefined);
+  assert.equal(ctx.alphaTargetFile(['EntryTest.java', 'Entry.java'], '完成Entry类'), entry.file);
+  assert.equal(ctx.alphaTargetFile(['Entry.java', 'Other.java'], '补全代码'), null);
+});
 
 test('countdown never authorizes a click, and an accepted click is not repeated', () => {
   const { button, clicks, submit } = scenario();

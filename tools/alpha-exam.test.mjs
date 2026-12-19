@@ -23,6 +23,7 @@ async function fixture(t, options = {}) {
   await page.goto('https://sxgxy.alphacoding.cn/exam/');
   await page.evaluate(opts => {
     const state = window.state = { deepseekApiKey: 'test', autoSubmit: opts.auto ?? true };
+    if (opts.refs) state.alphaMockReferences = opts.refs;
     const log = window.log = { requests: [], moves: [], saved: [], forbidden: [] };
     window.GM_getValue = (key, fallback) => state[key] ?? fallback;
     window.GM_setValue = (key, value) => { state[key] = value; };
@@ -42,6 +43,7 @@ async function fixture(t, options = {}) {
       <div class="single_sub_left"><div class="single_show"></div>
       <div class="btn_group_right"><button class="mark_question">待检查</button><button id="next">下一题</button></div></div>
       <div class="single_sub_right"><button>交卷</button></div></div>`;
+    if (opts.title) document.querySelector('.exam-type').textContent = opts.title;
     const groups = [['选择题', 1, 2], ['判断题', 3], ['简答题', 4], ['编程题', 5]];
     const cards = [];
     for (const [title, ...numbers] of groups) {
@@ -72,6 +74,7 @@ async function fixture(t, options = {}) {
       box.innerHTML = `<div class="subject_box"><span class="question${sep}order">${n}.</span>
         <h4 class="question${sep}title">题目 ${n}<pre>int x; // example\nx = 1;</pre></h4></div>`;
       const root = box.firstChild;
+      if (opts.stems?.[n]) root.querySelector('.question-title').textContent = opts.stems[n];
       if (n <= 3) {
         for (const id of n === 2 ? [1, 2, 3] : [1, 2]) {
           const row = document.createElement('label');
@@ -87,7 +90,13 @@ async function fixture(t, options = {}) {
         root.insertAdjacentHTML('beforeend', `<div class="programming_codemirror"><div class="CodeMirror">编辑器</div></div>
           <div class="output"><div class="button"><button>运行</button><button id="save">保存</button></div><textarea>标准输入</textarea></div>`);
         let code = opts.code ?? 'public class Example { public int value() { } }';
-        root.querySelector('.CodeMirror').CodeMirror = {
+        if (opts.files) {
+          root.querySelector('.programming_codemirror').innerHTML = '<div class="multi-files-code-show">' +
+            '<div class="ivu-tabs-tab">ExampleTest.java</div><div class="ivu-tabs-tab">Example.java</div>' +
+            '<div class="CodeMirror">测试</div><div class="CodeMirror" style="display:none">目标</div></div>';
+          root.querySelector('.CodeMirror').CodeMirror = { getValue: () => '测试文件' };
+        }
+        root.querySelectorAll('.CodeMirror')[opts.files ? 1 : 0].CodeMirror = {
           getValue: () => code, getOption: name => name === 'mode' ? 'text/x-java' : false,
           operation: fn => fn(), posFromIndex: i => i, replaceRange: (v, a, b) => { code = code.slice(0, a) + v + code.slice(b); },
         };
@@ -121,6 +130,20 @@ test('单题页跨组作答，回读选项、简答和代码，只保存本题�
   assert.equal(await page.locator('.output textarea').inputValue(), '标准输入');
   assert.equal(await page.evaluate(() => state.chapterHistory.length), 1);
   assert.deepEqual(forbidden, []);
+});
+
+test('标题无关键词也使用本地原文，检查已答的多文件原模板，只写目标文件', async t => {
+  const code = '// 请补全代码';
+  const stems = { 4: '解释关键词的含义', 5: '完成Example类' };
+  const answer = '  首行\n\n第二行\n';
+  const source = 'public class Example { public int value() {return 7;} }';
+  const refs = [{ type: 'short', stem: stems[4], answer },
+    { type: 'program', file: 'Example.java', stem: stems[5], starter: code, answer: source }];
+  const page = await fixture(t, { start: 4, title: 'Java', code, stems, files: true, refs,
+    cards: { 1: 'finish', 2: 'finish', 3: 'finish', 5: 'finish' } });
+  await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('手动交卷'), null, { timeout: 8000 });
+  assert.deepEqual(await page.evaluate(() => log), { requests: [], moves: [5], saved: [[4, answer], [5, source]], forbidden: [] });
+  assert.equal(await page.evaluate(() => document.querySelector('.CodeMirror').CodeMirror.getValue()), '测试文件');
 });
 
 test('入口、查看成绩、题头与答题卡错位时不发请求，切题后丢弃迟到结果', async t => {
