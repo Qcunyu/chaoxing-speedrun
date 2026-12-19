@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 const source = readFileSync(new URL('../chaoxing-speedrun.user.js', import.meta.url), 'utf8');
 const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaSubmit', 'alphaAdvance',
   'alphaMove', 'takeAlphaResume', 'refreshAlphaNext', 'alphaIncomplete', 'alphaRecheckProgram', 'alphaProgram',
-  'programSections', 'alphaInputGap', 'alphaProgramLayout', 'alphaWriteProgram', 'alphaEditKey', 'alphaRememberEdit', 'alphaRestoreEdit',
+  'programSections', 'alphaInputGap', 'alphaProgramLayout', 'alphaProgramData', 'alphaWriteProgram', 'alphaEditKey', 'alphaRememberEdit', 'alphaRestoreEdit',
   'alphaPreparedDraft', 'alphaJavaParts', 'alphaJavaMask', 'alphaJavaScope', 'alphaJavaIssue',
   'alphaMisplacedMembers', 'alphaApplyRepair', 'alphaHasJavaDeclaration',
   'appendAlphaSource', 'safeReportText', 'alphaProgramEditor', 'alphaIdentity', 'alphaClaimReview',

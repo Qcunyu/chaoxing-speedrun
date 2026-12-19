@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { chromium } from 'playwright';
+
+// 完整用户脚本在一次性、离线浏览器中运行。所有试卷、模型响应和保存事件均来自本地。
+const source = readFileSync(new URL('../chaoxing-speedrun.user.js', import.meta.url), 'utf8');
+let browser;
+before(async () => {
+  browser = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : undefined });
+});
+after(() => browser?.close());
+
+async function fixture(t, options = {}) {
+  const page = await browser.newPage({ offline: true, serviceWorkers: 'block' });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  t.after(async () => {
+    await page.close();
+    assert.deepEqual(errors, []);
+  });
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' }));
+  await page.goto('https://sxgxy.alphacoding.cn/exam/');
+  await page.evaluate(opts => {
+    const state = window.state = { deepseekApiKey: 'test', autoSubmit: opts.auto ?? true };
+    const log = window.log = { requests: [], moves: [], saved: [], forbidden: [] };
+    window.GM_getValue = (key, fallback) => state[key] ?? fallback;
+    window.GM_setValue = (key, value) => { state[key] = value; };
+    window.GM_registerMenuCommand = () => {};
+    window.GM_info = { script: { version: 'test' } };
+    window.GM_xmlhttpRequest = request => {
+      const data = JSON.parse(JSON.parse(request.data).messages[1].content);
+      log.requests.push(data);
+      const answer = data.type === '编程' ? { answers: { 1: 'return 7;' } }
+        : data.type === '简答' ? { answers: { 1: '第一行\n第二行' } }
+        : { optionIds: data.type === '多选' ? [1, 3] : [2] };
+      setTimeout(() => request.onload({ status: 200, responseText: JSON.stringify({
+        choices: [{ message: { content: JSON.stringify(answer) }, finish_reason: 'stop' }],
+      }) }), opts.delay ?? 20);
+    };
+    document.body.innerHTML = `<div class="single-exercise-exam"><label class="exam-type">Java 模考</label>
+      <div class="single_sub_left"><div class="single_show"></div>
+      <div class="btn_group_right"><button class="mark_question">待检查</button><button id="next">下一题</button></div></div>
+      <div class="single_sub_right"><button>交卷</button></div></div>`;
+    const groups = [['选择题', 1, 2], ['判断题', 3], ['简答题', 4], ['编程题', 5]];
+    const cards = [];
+    for (const [title, ...numbers] of groups) {
+      const list = document.createElement('dl');
+      list.className = 'sunject_result';
+      list.innerHTML = '<dt>' + title + '</dt><dd></dd>';
+      document.querySelector('.single_sub_right').append(list);
+      for (const n of numbers) {
+        const card = document.createElement('span');
+        card.id = 'subject_order' + n;
+        card.textContent = n;
+        card.className = opts.cards?.[n] || 'not';
+        card.onclick = () => { log.moves.push(n); render(n); };
+        list.querySelector('dd').append(card);
+        cards[n] = card;
+      }
+    }
+    const box = document.querySelector('.single_show');
+    window.render = function render(n, path) {
+      const section = groups.findIndex(g => g.includes(n));
+      history.replaceState({}, '', path || '/exam/examsingleMode/555/' + section + '/' + (groups[section].indexOf(n) - 1) + '?status=exam');
+      const save = value => {
+        log.saved.push([n, value]);
+        if (opts.error) document.body.insertAdjacentHTML('beforeend', '<div class="ivu-message-error">错误</div>');
+        if (!opts.lost) cards[n].className = 'finish';
+      };
+      const sep = n <= 3 ? '_' : '-';
+      box.innerHTML = `<div class="subject_box"><span class="question${sep}order">${n}.</span>
+        <h4 class="question${sep}title">题目 ${n}<pre>int x; // example\nx = 1;</pre></h4></div>`;
+      const root = box.firstChild;
+      if (n <= 3) {
+        for (const id of n === 2 ? [1, 2, 3] : [1, 2]) {
+          const row = document.createElement('label');
+          row.innerHTML = `<input type="${n === 2 ? 'checkbox' : 'radio'}" name="answer" style="opacity:0">
+            <span class="markdown_option">${id}：</span><span class="markdown_option">选项 ${id}</span>`;
+          row.querySelector('input').onchange = () => save(id);
+          root.append(row);
+        }
+      } else if (n === 4) {
+        root.insertAdjacentHTML('beforeend', '<div class="short-answer"><textarea></textarea></div>');
+        root.querySelector('textarea').onblur = ev => save(ev.target.value);
+      } else {
+        root.insertAdjacentHTML('beforeend', `<div class="programming_codemirror"><div class="CodeMirror">编辑器</div></div>
+          <div class="output"><div class="button"><button>运行</button><button id="save">保存</button></div><textarea>标准输入</textarea></div>`);
+        let code = opts.code ?? 'public class Example { public int value() { } }';
+        root.querySelector('.CodeMirror').CodeMirror = {
+          getValue: () => code, getOption: name => name === 'mode' ? 'text/x-java' : false,
+          operation: fn => fn(), posFromIndex: i => i, replaceRange: (v, a, b) => { code = code.slice(0, a) + v + code.slice(b); },
+        };
+        root.querySelector('#save').onclick = () => save(code);
+      }
+      document.querySelector('#next').disabled = n === 5;
+      document.querySelector('#next').onclick = () => { log.moves.push(n + 1); render(n + 1); };
+    };
+    document.addEventListener('click', e => {
+      if (e.target.matches('button:not(#save):not(#next)')) log.forbidden.push(e.target.textContent);
+    });
+    render(opts.start ?? 1, opts.path);
+  }, options);
+  await page.addScriptTag({ content: source });
+  return page;
+}
+
+test('单题页跨组作答，回读选项、简答和代码，只保存本题，保留标准输入', async t => {
+  const page = await fixture(t);
+  await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('5/5'), null, { timeout: 14000 });
+  const { requests, saved, moves, forbidden } = await page.evaluate(() => log);
+  assert.deepEqual(requests.map(r => r.type), ['单选', '多选', '判断', '简答', '编程']);
+  assert.match(requests[0].stem, /example\nx = 1/);
+  assert.equal(requests[0].options[1].text, '选项 2');
+  assert.equal(requests[3].exampleLanguage, 'Java');
+  assert.equal(requests[4].file, 'Example.java');
+  assert.deepEqual(moves, [2, 3, 4, 5]);
+  assert.deepEqual(saved.slice(0, 5), [[1, 2], [2, 1], [2, 3], [3, 2], [4, '第一行\n第二行']]);
+  assert.equal(saved.length, 6);
+  assert.match(saved[5][1], /int value\(\)\s*\{\s*return 7;\s*\}/);
+  assert.equal(await page.locator('.output textarea').inputValue(), '标准输入');
+  assert.equal(await page.evaluate(() => state.chapterHistory.length), 1);
+  assert.deepEqual(forbidden, []);
+});
+
+test('入口、查看成绩、题头与答题卡错位时不发请求，切题后丢弃迟到结果', async t => {
+  const page = await fixture(t, { path: '/exam/', delay: 350, auto: false });
+  for (const path of ['/exam/', '/exam/examsingleMode/555/0/0?status=review', '/exam/examsingleMode/555/0/1?status=exam']) {
+    await page.evaluate(path => {
+      render(1, path);
+      window.dispatchEvent(new Event('pageshow'));
+    }, path);
+    await page.waitForTimeout(120);
+  }
+  assert.equal(await page.evaluate(() => log.requests.length), 0);
+  await page.evaluate(() => render(1));
+  await page.waitForFunction(() => log.requests.length === 1);
+  await page.evaluate(() => render(4));
+  await page.waitForFunction(() => document.querySelector('textarea').value.length > 0);
+  assert.deepEqual(await page.evaluate(() => [log.requests.length, log.moves, log.saved, log.forbidden]), [2, [], [], []]);
+});
+
+test('中途进入时跳过已答和待检查题，最后回查卷首未答题', async t => {
+  const page = await fixture(t, { start: 3, cards: { 2: 'wait', 4: 'finish', 5: 'finish' } });
+  await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('待核对第 2 题'), null, { timeout: 6000 });
+  assert.deepEqual(await page.evaluate(() => [log.moves, log.saved, log.forbidden]), [[1], [[3, 2], [1, 2]], []]);
+});
+
+test('编程代码已写好时保留原文，完成其余试题后列出待核对题号', async t => {
+  const code = 'public class Example { public int value() { return 42; } }';
+  const page = await fixture(t, { start: 5, code, cards: { 2: 'finish', 3: 'finish', 4: 'finish' } });
+  await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('待核对第 5 题'), null, { timeout: 7000 });
+  assert.deepEqual(await page.evaluate(() => [log.requests.length, log.moves, log.saved, log.forbidden]), [1, [1], [[1, 2]], []]);
+});
+
+test('自动提交关闭时不点编程保存按钮，恢复后只保存一次', async t => {
+  const page = await fixture(t, { start: 5, auto: false, cards: { 1: 'finish', 2: 'finish', 3: 'finish', 4: 'finish' } });
+  await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('手动切题'), null, { timeout: 5000 });
+  assert.deepEqual(await page.evaluate(() => [log.requests.length, log.moves, log.saved]), [1, [], []]);
+  await page.evaluate(() => { state.autoSubmit = true; });
+  await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('5/5'), null, { timeout: 4000 });
+  assert.deepEqual(await page.evaluate(() => [log.requests.length, log.saved.length, log.forbidden]), [1, 1, []]);
+});
+
+test('请求时用户修改简答，保留输入，不切走', async t => {
+  const page = await fixture(t, { start: 4, delay: 350 });
+  await page.waitForFunction(() => log.requests.length);
+  await page.locator('textarea').fill('手动草稿');
+  await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('已变化'));
+  assert.equal(await page.locator('textarea').inputValue(), '手动草稿');
+  assert.deepEqual(await page.evaluate(() => [log.moves, log.saved]), [[], []]);
+});
+
+for (const failure of ['lost', 'error']) {
+  test('保存未确认或页面报错不提前切换 ' + failure, async t => {
+    const page = await fixture(t, { [failure]: true });
+    await page.waitForFunction(() => log.saved.length);
+    await page.waitForTimeout(1450);
+    assert.deepEqual(await page.evaluate(() => [log.requests.length, log.moves, log.saved, log.forbidden]), [1, [], [[1, 2]], []]);
+  });
+}

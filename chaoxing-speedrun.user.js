@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      2.2.6
-// @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业，两个站点共用 DeepSeek 设置和自动提交开关。
+// @version      2.3
+// @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业与单题模式试卷，两个站点共用 DeepSeek 设置和自动提交开关。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
 // @match        https://sxgxy.alphacoding.cn/*
@@ -26,7 +26,7 @@
   'use strict';
 
   const CHAPTER_PATH = /^\/mycourse\/studentstudy\/?$/i;
-  // AlphaCoding 从课堂列表进入详情时不会重载脚本。仅在作业详情页启用助手。
+  // AlphaCoding 的作业和单题试卷都可能在同一文档内切换路由。
   const isAlpha = location.origin === 'https://sxgxy.alphacoding.cn';
   const ALPHA_TASK_PATH = /^\/classroom\/\d+\/task\/\d+\/detail\/?$/;
   const platformName = isAlpha ? 'AlphaCoding' : '学习通';
@@ -50,6 +50,13 @@
 
   function isExamPage(path) {
     return EXAM_PATH.test(path) && !EXAM_NOTES_PATH.test(path);
+  }
+
+  function alphaExamRoute(url = location) {
+    const parts = /^\/exam\/examsingleMode\/(\d+)\/(\d+)\/(\d+)\/?$/i.exec(url.pathname);
+    const status = new URLSearchParams(url.search).get('status');
+    if (!parts || (status && status !== 'exam')) return null;
+    return { paper: parts[1], section: Number(parts[2]), index: Number(parts[3]) };
   }
 
   const API_KEY = 'deepseekApiKey';
@@ -659,6 +666,7 @@
 
   function chapterName() {
     if (isAlpha) {
+      if (alphaExamRoute()) return document.querySelector('.single-exercise-exam .exam-type')?.textContent.trim().slice(0, 100) || 'AlphaCoding 单题试卷';
       const heading = document.querySelector('.exercise-task-answer .n-card-cover h3, article.task_item h2');
       return heading?.textContent.trim().slice(0, 100) || 'AlphaCoding 课堂作业';
     }
@@ -673,7 +681,9 @@
     const chapter = chapterName();
     const id = params.get('chapterId') || params.get('workId')
       || document.getElementById('testPaperId')?.value || params.get('examRelationId') || chapter;
-    const key = isAlpha ? 'alpha:' + location.pathname : JSON.stringify([isChapter ? 'chapter' : isTopic ? 'discussion' : isExam ? 'exam' : 'work',
+    const paper = isAlpha && alphaExamRoute()?.paper;
+    const key = isAlpha ? 'alpha:' + (paper ? 'exam:' + paper : location.pathname)
+      : JSON.stringify([isChapter ? 'chapter' : isTopic ? 'discussion' : isExam ? 'exam' : 'work',
       params.get('courseId'), params.get('clazzid') ?? params.get('classId'), isTopic ? location.pathname : id]);
     if (key === activeChapterKey && homeChapter.textContent === chapter) return;
     const history = GM_getValue(chapterHistoryKey, []);
@@ -3286,7 +3296,7 @@
 
   if (alphaPeers) alphaPeers.onmessage = ({ data }) => {
     const run = alphaRun;
-    if (!run || !data || run.closed || run.finished) return;
+    if (!run || run.exam || !data || run.closed || run.finished) return;
     if (data.until > Date.now() && data.until <= Date.now() + 3600000) alphaDelayUntil(data.until);
     if (data.path !== run.path || data.count !== run.count) return;
     if (data.join) {
@@ -3769,6 +3779,19 @@
     return file ? { editor, code, file } : null;
   }
 
+  function alphaProgramData(doc, stem, layout, clearBody = false) {
+    const { file, code, sections } = doc;
+    let template = code;
+    for (let i = sections.length - 1; i >= 0; i--) {
+      const { from, to } = sections[i];
+      const marker = ['methods', 'slots', 'classBody'].includes(layout.mode) ? '/* slot ' + (i + 1) + ' */' : '';
+      if (marker || clearBody) template = template.slice(0, from) + (marker || '\n') + template.slice(to);
+    }
+    const data = { type: '编程', stem, mode: layout.mode, file, template, answerSlots: sections.map((_, i) => i + 1) };
+    if (file.endsWith('.java')) data.scopes = sections.map(section => alphaJavaScope(code, section));
+    return data;
+  }
+
   function alphaWriteProgram(doc, values) {
     let expected = doc.code;
     const { editor, sections } = doc;
@@ -3837,8 +3860,9 @@
     const revision = keyRevision;
     const current = () => alphaRun === run && run.path === location.pathname && run.item === item
       && item.signature === question.signature
-      && item.root.isConnected && run.dialog.querySelector('.exercise-nav-btn.current')?.textContent.trim() === item.number
-      && alphaIdentity(item.root, item.number).matches !== false
+      && item.root.isConnected && (run.exam ? alphaExamRoute()?.paper === run.exam
+        : run.dialog.querySelector('.exercise-nav-btn.current')?.textContent.trim() === item.number
+          && alphaIdentity(item.root, item.number).matches !== false)
       && keyRevision === revision && GM_getValue(API_KEY, '') === key;
     run.busy = true;
     const attempt = ++item.attempts;
@@ -4218,15 +4242,7 @@
         }
         trace('AlphaCoding 复核', label + ' 已核对上次提交的代码与写入位置');
       }
-      let template = doc.code;
-      for (let i = layout.sections.length - 1; i >= 0; i--) {
-        const { from, to } = layout.sections[i];
-        const marker = ['methods', 'slots', 'classBody'].includes(layout.mode) ? '/* slot ' + (i + 1) + ' */' : '';
-        if (marker || restored || layout.repair) template = template.slice(0, from) + (marker || '\n') + template.slice(to);
-      }
-      const data = { type: '编程', stem,
-        mode: layout.mode, file: doc.file, template, answerSlots: doc.sections.map((_, i) => i + 1) };
-      if (doc.file.endsWith('.java')) data.scopes = doc.sections.map(section => alphaJavaScope(doc.code, section));
+      const data = alphaProgramData(doc, stem, layout, restored || layout.repair);
       item.program = { type: 'program', data, images, sections: layout.sections, signature: item.signature };
       item.expected = doc.code;
       const description = { file: '整份文件', classBody: '类体补全', methods: '构造器或方法体', slots: '方法内的补全位置', blocks: '标记区' }[layout.mode];
@@ -4514,6 +4530,232 @@
     alphaSubmit(run, item, button, feedback);
   }
 
+  // 单题试卷的路径是卷号 / 分组下标 / 组内下标，答题卡和题头用全卷题号。
+  function alphaExamView(route) {
+    const page = document.querySelector('.single-exercise-exam');
+    const root = page?.querySelector('.single_sub_left .single_show > .subject_box');
+    if (!visible(root) || visible(page.querySelector('.loading'))) return;
+    const groups = [...page.querySelectorAll('.single_sub_right .sunject_result')];
+    const cards = groups.map(group => [...group.querySelectorAll('dd span[id^=subject_order]')]);
+    const card = cards[route.section]?.[route.index];
+    const number = card?.textContent.trim();
+    const order = root.querySelector('.question_order, .question-order')?.textContent.trim().replace(/[.．]$/, '');
+    if (!number || number !== order || card.id !== 'subject_order' + number || !card.matches('.not,.wait,.finish')) return;
+    return { page, root, card, number, cards: cards.flat(), kind: groups[route.section].querySelector('dt')?.textContent.trim() };
+  }
+
+  function readAlphaExam(view) {
+    const { root, kind } = view;
+    const images = [];
+    const read = node => {
+      const part = secretElementText(node, null, true, images, true);
+      return part.unknown || part.unreadableMedia || part.text.includes('\uFFFD') ? '' : part.text;
+    };
+    const stem = read(root.querySelector('.question_title, .question-title'));
+    if (!stem) return;
+    const inputs = [...root.querySelectorAll('input[type=radio], input[type=checkbox]')]
+      .filter(input => !input.closest('.question_title, .question-title'));
+    const field = root.querySelector('.short-answer textarea');
+    const pane = root.querySelector('.programming_codemirror');
+    let question;
+    if (inputs.length) {
+      const type = inputs[0].type;
+      const choices = inputs.map(input => {
+        const row = input.closest('label');
+        const options = row?.querySelectorAll('.markdown_option');
+        // 单选的字母与 Markdown 正文是兄弟节点，多选的文字直接放在 label 内。
+        const text = read(options?.length > 1 ? options[options.length - 1] : row);
+        return { input, row, text };
+      });
+      if (choices.length < 2 || choices.some(c => !c.text || !visible(c.row) || c.input.type !== type || c.input.disabled)) return;
+      const data = { type: type === 'checkbox' ? '多选' : kind?.includes('判断') ? '判断' : '单选', stem, options: choiceOptions(choices) };
+      question = { type, data, choices, value: alphaSelected({ choices }).join() };
+    } else if (field && !root.querySelector('.short-answer input[type=file], .short-answer .upload-demo')) {
+      if (!usable(field) || field.readOnly) return;
+      question = { type: 'short', data: { type: '简答', stem, answerSlots: [1] }, field, value: field.value };
+    } else if (pane) {
+      const wrappers = pane.querySelectorAll('.CodeMirror');
+      if (wrappers.length !== 1 || !visible(wrappers[0])) return;
+      const editor = wrappers[0].CodeMirror ?? pageWindow(document).document
+        .querySelector('.single_show .programming_codemirror .CodeMirror')?.CodeMirror;
+      const save = [...root.querySelectorAll('.output .button button')].find(b => b.textContent.trim() === '保存');
+      if (!editor?.getValue || !editor.replaceRange || !editor.posFromIndex || editor.getOption('readOnly') || !save) return;
+      const code = editor.getValue('\n');
+      const mode = editor.getOption('mode');
+      const language = typeof mode === 'string' ? mode : mode?.name;
+      const name = alphaJavaMask(code).match(/\bclass\s+([\p{L}_$][\p{L}\p{N}_$]*)/u)?.[1]
+        || stem.match(/\b([A-Za-z_$][\w$]*)\.java\b/)?.[1] || 'Main';
+      const file = /java(?!script)/i.test(language) ? name + '.java'
+        : ({ 'text/x-c++src': 'main.cpp', 'text/x-python': 'main.py' })[language];
+      if (!file) return;
+      question = { type: 'program', data: { type: '编程', stem, file }, editor, save, value: code };
+    } else return;
+    question.images = images;
+    question.signature = JSON.stringify([question.data, images.map(i => i.source)]);
+    return question;
+  }
+
+  function alphaExamWrite(item, q) {
+    const answer = item.answer;
+    if (q.choices) {
+      // 多选每次 change 都会触发保存，先让页面应用上一次变化再选下一项。
+      const selected = alphaSelected(q);
+      const id = answer.find(n => !selected.includes(n));
+      if (!id) return selected.join();
+      const input = q.choices[id - 1].input;
+      if (!input.isConnected || input.disabled || location.pathname !== item.path) return null;
+      input.click();
+      return [...selected, id].sort((a, b) => a - b).join();
+    }
+    if (q.type === 'short') {
+      if (q.field.maxLength >= 0 && answer[0].length > q.field.maxLength) return null;
+      q.field.focus({ preventScroll: true });
+      q.field.value = answer[0];
+      q.field.dispatchEvent(new Event('input', { bubbles: true }));
+      return answer[0];
+    }
+    return alphaWriteProgram({ editor: q.editor, code: q.value, sections: item.layout.sections }, answer);
+  }
+
+  function alphaExamAdvance(run, view) {
+    const { cards, card, page, number } = view;
+    const item = run.item;
+    const index = cards.indexOf(card);
+    const pending = c => c.classList.contains('not') && !run.review.has(c.textContent.trim());
+    const target = cards.slice(index + 1).find(pending) || cards.find(pending);
+    const done = cards.filter(c => c.classList.contains('finish')).length;
+    if (!target) {
+      const check = cards.filter(c => !c.classList.contains('finish') || run.review.has(c.textContent.trim()));
+      const review = check.length ? '待核对第 ' + check.map(c => c.textContent.trim()).join('、') + ' 题。' : '';
+      alphaStatus('答题卡显示已答 ' + done + '/' + cards.length + '。' + review + '请检查后手动交卷。');
+      return;
+    }
+    if (!autoSubmitEnabled()) { alphaStatus('第 ' + number + ' 题已保留，请手动切题。'); return; }
+    if (item.moving) {
+      if (Date.now() - item.moving > 6000) alphaStatus('页面尚未切题，请检查页面提示或手动切换。');
+      return;
+    }
+    const next = [...page.querySelectorAll('.btn_group_right button')].find(b => b.textContent.trim() === '下一题');
+    const button = target === cards[index + 1] && usable(next) ? next : target;
+    if (!usable(button) || button === card || item.path !== location.pathname) {
+      alphaStatus('等待答题卡可用。');
+      return;
+    }
+    item.moving = Date.now();
+    alphaStatus('答题卡显示已答 ' + done + '/' + cards.length + '，前往第 ' + target.textContent.trim() + ' 题。');
+    button.click();
+  }
+
+  function inspectAlphaExam(route) {
+    if (alphaRun?.exam !== route.paper || alphaRun.revision !== keyRevision) {
+      releaseAlphaItem(alphaRun?.item);
+      alphaRun = { exam: route.paper, revision: keyRevision, review: new Set() };
+    }
+    const run = alphaRun;
+    if ([...document.querySelectorAll('.ivu-message-error, .ivu-notice-notice-error, .el-message--error')].some(visible)) {
+      run.error = '页面报告错误，已暂停，请检查答案是否保存。';
+    }
+    if (run.error) { alphaStatus(run.error); return; }
+    if (verificationVisible(document) || [...document.querySelectorAll('.ivu-modal-wrap, .el-dialog__wrapper, [role=dialog]')].some(visible)) {
+      alphaStatus('等待你处理试卷弹窗。');
+      return;
+    }
+    const view = alphaExamView(route);
+    if (!view) { alphaStatus('等待试卷题号与答题卡同步。'); return; }
+    const { root, number, card } = view;
+    const label = '第 ' + number + ' 题';
+    if (run.path !== location.pathname || run.item?.root !== root || run.item.number !== number) {
+      run.path = location.pathname;
+      run.item = { path: run.path, number, root, attempts: 0, wrong: [], retryAt: 0, since: Date.now() };
+    }
+    const item = run.item;
+    if (item.manual) { alphaStatus(label + ' ' + item.manual); return; }
+    if (item.moving || (!item.applied && !item.signature && !card.classList.contains('not'))) {
+      alphaExamAdvance(run, view);
+      return;
+    }
+    if (run.busy || Date.now() < item.retryAt) return;
+    const q = readAlphaExam(view);
+    if (!q && Date.now() - item.since >= 8000) item.issue = '题目未就绪或控件暂不支持';
+    if (item.issue) {
+      if (!run.review.has(number)) {
+        run.review.add(number);
+        trace('AlphaCoding 试卷', label + ' 暂缓，' + item.issue, 'WARN');
+      }
+      if (autoSubmitEnabled() && !item.applied) alphaExamAdvance(run, view);
+      else alphaStatus(label + ' ' + item.issue + '，请手动核对。');
+      return;
+    }
+    if (!q) { alphaStatus(label + ' 等待题面加载。'); return; }
+    if (!item.signature) {
+      if (q.type !== 'program' && q.value.trim()) {
+        item.manual = '已有答案，保留原内容，请核对后切题。';
+        alphaStatus(label + ' ' + item.manual);
+        return;
+      }
+      if (q.type === 'program') {
+        // 编辑器初始化会先返回空串，同一个模板稳定后才判断可填位置。
+        if (item.template !== q.value) {
+          item.template = q.value;
+          item.templateAt = Date.now();
+          return;
+        }
+        if (Date.now() - item.templateAt < 350) return;
+        item.layout = alphaProgramLayout(q.value, q.data.file, q.data.stem);
+        if (!item.layout || item.layout.sections.some(s => s.body.trim())) {
+          item.issue = '已有代码或无法确定补全位置，保留原文件';
+          return;
+        }
+      }
+      item.signature = q.signature;
+      item.expected = q.value;
+    }
+    if (q.signature !== item.signature || q.value !== item.expected || card.classList.contains('wait')
+        || (!item.applied && card.classList.contains('finish'))) {
+      item.manual = '题目或答案已变化，保留当前内容，请核对后切题。';
+      alphaStatus(label + ' ' + item.manual);
+      return;
+    }
+    if (!item.answer) {
+      if (item.attempts >= MAX_ANSWER_REQUESTS) { item.issue = '已达到复核次数上限'; return; }
+      if (q.type === 'program') {
+        q.data = alphaProgramData({ code: q.value, file: q.data.file, sections: item.layout.sections }, q.data.stem, item.layout);
+      }
+      alphaStart(run, item, q);
+      return;
+    }
+    if (!item.applied || (q.type === 'checkbox' && item.expected !== item.answer.join())) {
+      if (item.applied && Date.now() - item.writtenAt < 350) return;
+      item.expected = alphaExamWrite(item, q);
+      item.writtenAt = Date.now();
+      item.applied = true;
+      if (item.expected == null) item.manual = '未能完整填写，请检查后手动切题。';
+      scheduleInspection();
+      return;
+    }
+    if (!autoSubmitEnabled()) { alphaStatus(label + ' 已填写，请检查后手动切题。'); return; }
+    // 选择题由 change 保存，简答由 blur 保存，编程题只点本题的「保存」。
+    // 答题卡会先于服务器回执变色，只报告页面状态。这里永远不点击整卷交卷按钮。
+    if (!item.saving) {
+      if (q.save && !usable(q.save)) { alphaStatus(label + ' 等待保存按钮可用。'); return; }
+      item.saving = Date.now();
+      if (!card.classList.contains('finish')) {
+        if (q.field) q.field.blur();
+        if (q.save) q.save.click();
+      }
+      alphaStatus(label + ' 已填写，等待答题卡确认。');
+      return;
+    }
+    const elapsed = Date.now() - item.saving;
+    if (elapsed < 700) return;
+    if (!card.classList.contains('finish')) {
+      if (elapsed >= 8000) alphaStatus(label + ' 答题卡未确认保存，请检查后手动切题。');
+      return;
+    }
+    run.review.delete(number);
+    alphaExamAdvance(run, view);
+  }
+
   function inspectAlpha() {
     const path = location.pathname;
     const dialogs = [...document.querySelectorAll('.exercise-task-answer')].filter(visible);
@@ -4670,8 +4912,9 @@
   }
 
   function inspectPage() {
+    const examRoute = isAlpha && alphaExamRoute();
     if (isAlpha) {
-      if (!ALPHA_TASK_PATH.test(location.pathname)) {
+      if (!examRoute && !ALPHA_TASK_PATH.test(location.pathname)) {
         if (!host.hidden) host.hidden = true;
         releaseAlphaItem(alphaRun?.item);
         alphaRun = null;
@@ -4695,6 +4938,7 @@
     refreshHome();
     if (isAlpha) {
       observeChapter([document]);
+      if (examRoute) { inspectAlphaExam(examRoute); return; }
       if (alphaRun?.item) alphaRun.item.ready = false;
       try { inspectAlpha(); }
       finally {
