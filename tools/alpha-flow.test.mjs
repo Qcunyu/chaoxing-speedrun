@@ -13,6 +13,7 @@ const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaS
   'alphaMisplacedMembers', 'alphaApplyRepair', 'alphaHasJavaDeclaration',
   'alphaMockKey', 'alphaMockEntry', 'alphaMockPaper', 'alphaScoreRow', 'alphaMockBank', 'alphaMockMatch',
   'alphaJavaName', 'alphaExamLayout', 'alphaTargetFile', 'alphaOptionTexts',
+  'alphaReferenceFits', 'alphaMergeReferences', 'alphaExamWrite',
   'appendAlphaSource', 'safeReportText', 'alphaProgramEditor', 'alphaIdentity', 'alphaClaimReview',
   'readAlphaQuestion', 'alphaShortAnswer', 'alphaShortEditor', 'alphaShortRecord', 'alphaResumeShort', 'answerText']
   .map(name => {
@@ -118,6 +119,53 @@ test('相同题目必须匹配 Java 文件及初始模板，不改已有内容�
     { data: { ...q.data, stem: '输出 “2”' } }]) assert.equal(ctx.alphaMockMatch({ ...q, ...change }), undefined);
   assert.equal(ctx.alphaTargetFile(['EntryTest.java', 'Entry.java'], '完成Entry类'), entry.file);
   assert.equal(ctx.alphaTargetFile(['Entry.java', 'Other.java'], '补全代码'), null);
+});
+
+test('保留已有语句，子类构造器只在输出前插入一次父类调用', () => {
+  const { ctx } = scenario();
+  let code = ['class Base { Base(int n) {} }', 'public class Child extends Base {', '    Child(int n) {',
+    '        // 调用父类构造器', '        System.out.println(n);', '    }', '}'].join('\n');
+  const file = 'Child.java';
+  const layout = ctx.alphaExamLayout(code, file, '');
+  const data = ctx.alphaProgramData({ code, file, sections: layout.sections }, '', layout);
+  assert.equal(data.slotRoles.join(), 'super');
+  assert.ok(ctx.alphaJavaIssue(data, ['System.out.println(n);']));
+  assert.equal(ctx.alphaJavaIssue(data, ['super(n);']), '');
+  const editor = { getValue: () => code, operation: f => f(), posFromIndex: i => i,
+    replaceRange: (s, a, b) => { code = code.slice(0,a) + s + code.slice(b); } };
+  const expected = code.replace('// 调用父类构造器', 'super(n);');
+  assert.equal(ctx.alphaExamWrite({ layout, answer: ['super(n);'] }, { type: 'program', editor, value: code }), expected);
+  assert.equal(ctx.alphaExamLayout(expected, file, ''), null);
+});
+
+test('同一模板可补类成员和入口调用，遗漏方法时要求重新生成', () => {
+  const { ctx } = scenario();
+  const code = ['public class Item {','    int x;', '    // 定义构造方法', '', '    // 定义 display 方法',
+    '    public static void main(String[] args) {', '        // 创建对象并调用方法', '    }', '}'].join('\n');
+  const file = 'Item.java';
+  const layout = ctx.alphaExamLayout(code, file, '');
+  const data = ctx.alphaProgramData({ code, file, sections: layout.sections }, '', layout);
+  assert.equal(data.scopes.join(), 'class,method');
+  const call = 'new Item(5).display();';
+  assert.match(ctx.alphaJavaIssue(data, ['Item(int v){x=v;}', call]), /display/);
+  const body = 'Item(int v){x=v;} void display(){System.out.println(x);}';
+  assert.equal(ctx.alphaJavaIssue(data, [body, call]), '');
+  const answer = code.replace(/\/\/ 定义构造方法[\s\S]*?display 方法/, body).replace('// 创建对象并调用方法', call);
+  assert.equal(ctx.alphaReferenceFits({value: code,data:{file,stem:''}}, answer), true);
+  assert.equal(ctx.alphaReferenceFits({value: code.replace('int x;', 'int y;'),data:{file,stem:''}}, answer), false);
+});
+
+test('合并多次成绩不丢失旧题，三个连字符的显示差异不影响唯一选项', () => {
+  const { ctx } = scenario();
+  ctx.MOCK_KEY = 'refs';
+  const stem = '选择标签';
+  const e = {type:'radio',stem,options:['key---1','key---2'],answers:['key---2']};
+  assert.equal(ctx.alphaMergeReferences([e]), 1);
+  assert.equal(ctx.alphaMergeReferences([e,{type:'short',stem:'描述',answer:'内容'}]), 1);
+  assert.equal(ctx.refs.length, 2);
+  const pick = texts => ctx.alphaMockMatch({type:'radio',choices:true,images:[],data:{stem,options:texts.map(text=>({text}))}});
+  assert.equal(pick(['key—2','key—1']).ids.join(), '1');
+  assert.equal(pick(['key—2','key---2']), undefined);
 });
 
 test('countdown never authorizes a click, and an accepted click is not repeated', () => {

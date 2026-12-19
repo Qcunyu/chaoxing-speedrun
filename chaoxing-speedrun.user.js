@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         学习通速通 · Chaoxing Any%
 // @namespace    chaoxing-deepseek-study-helper
-// @version      2.4.1
-// @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业与单题模式试卷，两个站点共用 DeepSeek 设置和自动提交开关。
+// @version      3.0
+// @description  学习通课程导航、媒体播放与练习助手，支持 AlphaCoding 课堂作业与考试，两个站点共用 DeepSeek 设置和自动提交开关。
 // @license      MIT
 // @match        https://*.chaoxing.com/*
 // @match        https://sxgxy.alphacoding.cn/*
 // @connect      api.deepseek.com
+// @connect      cunyu-study.duckdns.org
 // @connect      chaoxing.com
 // @connect      www.forestpolice.org
 // @resource     cxGlyphTable https://www.forestpolice.org/ttf/2.0/table.json
@@ -53,13 +54,159 @@
   }
 
   function alphaExamRoute(url = location) {
+    const full = /^\/exam\/examMode\/(\d+)\/?$/i.exec(url.pathname);
     const parts = /^\/exam\/examsingleMode\/(\d+)\/(\d+)\/(\d+)\/?$/i.exec(url.pathname);
     const status = new URLSearchParams(url.search).get('status');
+    if (full && (!status || status === 'exam')) return { paper: full[1], full: true };
     if (!parts || (status && status !== 'exam')) return null;
     return { paper: parts[1], section: Number(parts[2]), index: Number(parts[3]) };
   }
 
   const API_KEY = 'deepseekApiKey';
+  // 本机 API_KEY 永不由账号操作写入。GM 只持有临时令牌及由服务端会话随机数封装的解密材料。
+  const LAN_SESSION = 'lanAccount3';
+  const LAN_COMPARE = 'lanCompare3';
+  let lan = null, restoring = false, lanBusy = false, lanRetry = 0;
+  const localKey = () => GM_getValue(API_KEY, '');
+  const activeKey = () => lan?.until > Date.now() && lan.key ? lan.key : localKey();
+  const lanEl = id => panel.getElementById('lan-' + id);
+  const bytes64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+  const un64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const utf8 = s => new TextEncoder().encode(s);
+  const hexBytes = a => [...new Uint8Array(a)].map(x => x.toString(16).padStart(2, '0')).join('');
+  function lanRequest(action, data, token, timeout = 6000) {
+    return new Promise((resolve, reject) => {
+      const fail = () => reject(new Error('局域网服务不可用，请检查网络或脚本联网权限。'));
+      GM_xmlhttpRequest({
+        method: 'POST', anonymous: true, redirect: 'error', timeout,
+        url: 'https://cunyu-study.duckdns.org:8444/' + action,
+        headers: { 'Content-Type': 'application/json', 'X-Study-Client': '3',
+          ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+        data: JSON.stringify(data), ontimeout: fail, onerror: fail, onabort: fail,
+        onload: r => {
+          if (r.status === 200) {
+            try { resolve(JSON.parse(r.responseText)); } catch { fail(); }
+          } else if (r.status === 401) reject(new Error(action === 'login' ? '账号或密码错误。' : '登录已失效，请重新登录。'));
+          else if (r.status === 409) reject(new Error('账号已存在。'));
+          else if (r.status === 429) reject(new Error('请求过于频繁，请稍后重试。'));
+          else fail();
+        },
+      });
+    });
+  }
+
+  async function lanCrypt(raw, name, value, decrypt = false) {
+    const method = decrypt ? 'decrypt' : 'encrypt';
+    const k = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, [method]);
+    const data = decrypt ? un64(value) : utf8(value);
+    const iv = decrypt ? data.slice(0, 12) : crypto.getRandomValues(new Uint8Array(12));
+    const out = await crypto.subtle[method]({ name: 'AES-GCM', iv, additionalData: utf8(name) },
+      k, decrypt ? data.slice(12) : data);
+    return decrypt ? new TextDecoder().decode(out) : bytes64([...iv, ...new Uint8Array(out)]);
+  }
+
+  function drawLan() {
+    lanEl('form').hidden = !!lan;
+    lanEl('active').hidden = !lan;
+    lanEl('bind').disabled = !localKey() || lanBusy;
+    lanEl('bind').textContent = lan?.vault ? '更新绑定密钥' : '绑定本机密钥';
+    lanEl('bank').checked = GM_getValue(LAN_COMPARE, true);
+    lanEl('state').textContent = lan ? lan.name + ' · ' + (lan.key ? '使用账号密钥' : '未绑定密钥') +
+      ' · ' + new Date(lan.until).toLocaleTimeString() + ' 到期' + (isAlpha ? ' · 题库 ' + lan.count + ' 题' : '')
+      : '未登录 · 可直接使用本机密钥';
+    keySaved.querySelector('span').textContent = lan?.key ? '正在使用账号密钥' : 'DeepSeek API Key 已保存';
+    resetKey.hidden = !!lan?.key;
+  }
+
+  function switchLan(next) {
+    lan = next;
+    keyRevision++;
+    authFailed = lan?.key ? false : GM_getValue('deepseekAuthFailed', false);
+    balanceLow = lan?.key ? false : GM_getValue('deepseekBalanceLow', false);
+    balanceStatus.textContent = '';
+    drawLan();
+    showKeyView();
+    scheduleInspection();
+  }
+
+  async function restoreLan() {
+    if (restoring || lanBusy) return;
+    const saved = GM_getValue(LAN_SESSION, null);
+    if (!saved || saved.until <= Date.now()) {
+      if (saved) GM_setValue(LAN_SESSION, null);
+      if (lan) switchLan(null);
+      return;
+    }
+    if (lan?.token === saved.token && lan.generation === saved.generation) return;
+    if (lan) switchLan(null);
+    if (Date.now() < lanRetry) return;
+    restoring = true;
+    try {
+      const info = await lanRequest('session', {}, saved.token);
+      const secret = un64(await lanCrypt(un64(info.wrap), info.name, saved.sealed, true));
+      const key = info.vault ? await lanCrypt(secret, info.name, info.vault, true) : '';
+      if (GM_getValue(LAN_SESSION, null)?.token === saved.token && !lanBusy && saved.until > Date.now()) {
+        switchLan({ ...saved, name: info.name, secret, key, count: info.count, vault: info.vault });
+        lanEl('note').textContent = '';
+      }
+    } catch (e) {
+      if (e.message.includes('失效') && GM_getValue(LAN_SESSION, null)?.token === saved.token) GM_setValue(LAN_SESSION, null);
+      lanEl('note').textContent = '账号未恢复，暂用本机设置。';
+      lanRetry = Date.now() + 60000;
+    } finally { restoring = false; scheduleInspection(); }
+  }
+
+  async function accountAction(action) {
+    if (lanBusy || restoring) return;
+    const note = lanEl('note');
+    note.textContent = '';
+    lanBusy = true;
+    try {
+      if (action === 'logout') {
+        const token = lan?.token;
+        GM_setValue(LAN_SESSION, null);
+        switchLan(null);
+        if (token) await lanRequest(action, {}, token).catch(() => { note.textContent = '已在本机退出，远端会话最迟 4 小时后失效。'; });
+        return;
+      }
+      if (action === 'bind') {
+        const key = localKey(), current = lan;
+        if (!current || !key || !window.confirm('将本机密钥加密绑定到 ' + current.name + '，覆盖该账号之前的绑定？本机原密钥保留。')) return;
+        const vault = await lanCrypt(current.secret, current.name, key);
+        await lanRequest(action, { vault }, current.token);
+        const saved = GM_getValue(LAN_SESSION, null);
+        if (saved?.token !== current.token) return;
+        const generation = saved.generation + 1;
+        GM_setValue(LAN_SESSION, { ...saved, generation });
+        switchLan({ ...current, vault, key, generation });
+        note.textContent = '已绑定。其他设备重新登录即可使用。';
+        return;
+      }
+      const name = lanEl('user').value.trim().normalize('NFKC').toLowerCase();
+      const pass = lanEl('pass').value;
+      lanEl('pass').value = '';
+      if (!/^[\p{L}\p{N}_.-]{3,40}$/u.test(name) || pass.length < 10) {
+        note.textContent = '账号需 3–40 位，密码至少 10 位。';
+        return;
+      }
+      note.textContent = '正在连接局域网服务…';
+      const material = await crypto.subtle.importKey('raw', utf8(pass), 'PBKDF2', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', iterations: 600000,
+        salt: utf8('study-helper/v3/' + name) }, material, 512);
+      const secret = new Uint8Array(bits.slice(32));
+      const res = await lanRequest(action, { name, proof: hexBytes(bits.slice(0, 32)) });
+      const sealed = await lanCrypt(un64(res.wrap), name, bytes64(secret));
+      const key = res.vault ? await lanCrypt(secret, name, res.vault, true) : '';
+      const saved = { token: res.token, sealed, generation: 0, until: Date.now() + Math.min(14400, res.remaining) * 1000 };
+      GM_setValue(LAN_SESSION, saved);
+      lanEl('user').value = '';
+      switchLan({ ...saved, name, secret, key, count: res.count, vault: res.vault });
+      note.textContent = key ? '已登录，退出后恢复本机设置。' : '已登录。需要跨设备使用时，请主动绑定本机密钥。';
+    } catch (e) {
+      note.textContent = e instanceof Error && e.name === 'Error' ? e.message : '账号操作失败，请重新登录。';
+    } finally { lanBusy = false; drawLan(); }
+  }
+
   const AUTO_SUBMIT = 'autoSubmit';
   const PROJECT_URL = 'https://github.com/Qcunyu/chaoxing-speedrun';
   const SCRIPTCAT_URL = 'https://scriptcat.org/zh-CN/script-show-page/9309';
@@ -231,6 +378,25 @@
               <input id="auto-submit" type="checkbox" role="switch" aria-describedby="submit-hint">
             </label>
             <p class="hint" id="submit-hint">关闭后只填写答案，留在当前页供你检查。讨论回复会保留为草稿。</p>
+            <details class="settings-group" id="lan-account">
+              <summary>局域网账号与密钥同步</summary>
+              <p id="lan-state"></p>
+              <div id="lan-form">
+                <label class="field">账号<input id="lan-user" autocomplete="off" maxlength="40" placeholder="3–40 位中英文、数字、点、横线或下划线"></label>
+                <label class="field">密码<input id="lan-pass" type="password" autocomplete="off" maxlength="128" placeholder="至少 10 位，勿使用学校密码"></label>
+                <div class="actions"><button type="button" id="lan-login">登录</button><button type="button" id="lan-register">注册</button></div>
+              </div>
+              <div id="lan-active" hidden><div class="actions">
+                <button type="button" id="lan-bind">绑定本机密钥</button>
+                <button type="button" id="lan-logout">退出账号</button>
+              </div></div>
+              <p>登录有效期 4 小时。绑定仅同步加密副本。临时设备可使用原密钥直连 DeepSeek，请只在可信设备登录。</p>
+              <output id="lan-note" aria-live="polite"></output>
+            </details>
+            <label class="setting-row" id="lan-bank-row" hidden>题库比较
+              <input type="checkbox" role="switch" id="lan-bank">
+            </label>
+            <p id="lan-hint" hidden>仅 AlphaCoding 考试。登录后先查局域网题库，未命中或离线时继续原有流程。</p>
             <div class="settings-group" id="mock-tools" hidden>
               <strong>单题卷对照</strong>
               <p id="mock-count"></p>
@@ -241,7 +407,7 @@
                 <button type="button" id="mock-clear">清除</button>
                 <button type="button" id="mock-page" hidden>核对当前成绩页</button>
               </div>
-              <p>导入会替换本机参考，按题干匹配单题卷。只导入自己的可信文件。核对成绩不会改变参考。</p>
+              <p>手动导入只合并到本机。核对成绩不会上传或修改题库。</p>
               <output id="mock-report" aria-live="polite"></output>
             </div>
             <div class="settings-group">
@@ -396,7 +562,7 @@
   panel.querySelector('#edge-confirm').hidden = !isEdge;
 
   function updateReminders() {
-    const hasKey = Boolean(GM_getValue(API_KEY, ''));
+    const hasKey = Boolean(activeKey());
     const keyReminder = panel.querySelector('#reminder-key');
     keyReminder.hidden = hasKey && !authFailed;
     keyReminder.querySelector('span').textContent = hasKey && authFailed ? authNotice : '添加 DeepSeek 密钥后即可自动答题。';
@@ -408,14 +574,14 @@
   function setBalanceLow(low) {
     if (balanceLow === low) return;
     balanceLow = low;
-    GM_setValue('deepseekBalanceLow', low);
+    if (!lan?.key) GM_setValue('deepseekBalanceLow', low);
     updateReminders();
   }
 
   function setAuthFailed(failed) {
     if (authFailed === failed) return;
     authFailed = failed;
-    GM_setValue('deepseekAuthFailed', failed);
+    if (!lan?.key) GM_setValue('deepseekAuthFailed', failed);
     updateReminders();
   }
 
@@ -1642,8 +1808,9 @@
   });
 
   function showKeyView(confirm = false) {
-    const saved = Boolean(GM_getValue(API_KEY, ''));
+    const saved = Boolean(activeKey());
     const confirming = saved && confirm;
+    drawLan();
     keyEditor.hidden = saved;
     keySaved.hidden = !saved;
     balanceSetting.hidden = !saved;
@@ -1676,6 +1843,10 @@
   const MOCK_KEY = 'alphaMockReferences';
   let mockPanelOpen = false;
   if (isAlpha) setupMockTools();
+  lanEl('bank-row').hidden = lanEl('hint').hidden = !isAlpha;
+  lanEl('bank').onchange = () => GM_setValue(LAN_COMPARE, lanEl('bank').checked);
+  for (const action of ['login','register','bind','logout']) lanEl(action).onclick = () => accountAction(action);
+  drawLan();
   showKeyView();
   panel.querySelector('#save-key').addEventListener('click', saveKey);
   keyInput.addEventListener('keydown', (event) => {
@@ -1707,14 +1878,14 @@
   });
 
   checkBalance.addEventListener('click', () => {
-    const key = GM_getValue(API_KEY, '');
+    const key = activeKey();
     if (!key || checkBalance.disabled) return;
     const revision = keyRevision;
     checkBalance.disabled = true;
     balanceStatus.textContent = '正在检查余额…';
     const finish = (message, available) => {
       checkBalance.disabled = false;
-      if (revision !== keyRevision || GM_getValue(API_KEY, '') !== key) return;
+      if (revision !== keyRevision || activeKey() !== key) return;
       balanceStatus.textContent = message;
       if (available === undefined) return;
       const resumed = available && (balanceLow || authFailed);
@@ -1730,7 +1901,7 @@
       method: 'GET', url: BALANCE_URL, anonymous: true, redirect: 'error',
       headers: { Authorization: `Bearer ${key}` }, timeout: 15000,
       onload(response) {
-        const current = revision === keyRevision && GM_getValue(API_KEY, '') === key;
+        const current = revision === keyRevision && activeKey() === key;
         if (response.status === 401) {
           if (current) setAuthFailed(true);
           finish('密钥未通过验证，请检查设置。'); return;
@@ -1794,9 +1965,9 @@
         timeout: 45000,
         onload(response) {
           report(`HTTP ${response.status}`);
-          if (response.status === 401 && revision === keyRevision && GM_getValue(API_KEY, '') === key) setAuthFailed(true);
+          if (response.status === 401 && revision === keyRevision && activeKey() === key) setAuthFailed(true);
           if ((response.status === 402 || response.status === 200)
-              && revision === keyRevision && GM_getValue(API_KEY, '') === key) {
+              && revision === keyRevision && activeKey() === key) {
             setBalanceLow(response.status === 402);
           }
           const errors = {
@@ -2761,7 +2932,7 @@
       return;
     }
 
-    const key = GM_getValue(API_KEY, '');
+    const key = activeKey();
     if (!key) { setStatus(requestStatus, '请先在助手面板里保存 DeepSeek API Key。'); return; }
     if (authFailed) { setStatus(requestStatus, authNotice); return; }
     if (balanceLow) { setStatus(requestStatus, 'DeepSeek 余额不足，等待设置中复查。'); return; }
@@ -2993,7 +3164,7 @@
       applyQuizAnswer(currentCourse, attempt, parsed);
       return;
     }
-    const key = GM_getValue(API_KEY, '');
+    const key = activeKey();
     if (!key) {
       setStatus(courseStatus, '请先在助手面板里保存 DeepSeek API Key。');
       return;
@@ -3427,7 +3598,7 @@
       return;
     }
     if (!autoSubmitEnabled()) { alphaStatus('已关闭自动提交，请打开要检查的题目。'); return; }
-    if (!GM_getValue(API_KEY, '') || authFailed || balanceLow) {
+    if (!activeKey() || authFailed || balanceLow) {
       alphaStatus('请先检查 DeepSeek 密钥和余额。');
       return;
     }
@@ -3612,7 +3783,7 @@
         if (!part.startsWith('/')) return '_'.repeat(part.length);
         // 只认独立注释中的填空指令。字符串中的 TODO 和普通说明不是写入位置。
         const hint = part.replace(/^\/[/*]+\s*/, '').replace(/\*\/$/, '').trim();
-        const instruction = multi && /^(?:声明抽象方法|定义类变量|构造方法中|创建.+对象|输出|调用.+处理|根据输入|实现.+方法|你的代码)/.test(hint);
+        const instruction = multi && /^(?:声明抽象方法|定义类变量|定义(?:构造器|构造方法|.*方法)|构造方法中|创建.*对象|输出|调用.+处理|根据输入|实现.+方法|你的代码|请在此处补充|(?:请)?调用父类构造(?:方法|器|函数))/.test(hint);
         if (!code.slice(code.lastIndexOf('\n', index - 1) + 1, index).trim() && (instruction ||
             /^(?:请\s*)?(?:(?:在)?(?:此处|这里|下面|下方|下边|以下).*(?:写|补|填|完成|实现|使用|添加|输出|判断|计算)|(?:补全|补充|填入|填写|完善|完成|编写|实现|添加).*(?:代码|逻辑|功能|方法|语句|程序)|TODO\b|(?:write|add|insert|complete|put)\s+(?:your\s+|the\s+)?code\b)/i.test(hint))) {
           const end = index + part.length;
@@ -3748,6 +3919,16 @@
     for (const [i, value] of values.entries()) {
       const scope = data.scopes?.[i];
       const mask = alphaJavaMask(value);
+      const role = data.slotRoles?.[i];
+      if (role === 'super' && !/^\s*super\s*\([^;]*\)\s*;\s*$/.test(mask)) {
+        return '第 ' + (i + 1) + ' 处只需一条 super(...) 构造器调用，保留其后已有的输出。';
+      }
+      if (role?.startsWith('members:')) {
+        const members = alphaJavaParts(mask) || [];
+        const missing = role.slice(8).split(',').filter(name => !members.some(p => p.open >= 0 &&
+          p.header.includes('(') && p.header.split('(')[0].trim().split(/\s+/).at(-1) === name));
+        if (missing.length) return '第 ' + (i + 1) + ' 处缺少声明 ' + missing.join('、') + '，请在类成员区补全。';
+      }
       const parts = alphaJavaParts(data.mode === 'classBody' ? mask : mask + ';');
       if (data.mode === 'classBody' && !parts?.length) return '请返回完整的类成员声明，检查括号和分号。';
       if (!parts) return '第 ' + (i + 1) + ' 处括号不匹配，不要关闭模板中已有的代码块。';
@@ -3807,6 +3988,7 @@
     }
     const data = { type: '编程', stem, mode: layout.mode, file, template, answerSlots: sections.map((_, i) => i + 1) };
     if (file.endsWith('.java')) data.scopes = sections.map(section => alphaJavaScope(code, section));
+    if (sections.some(s => s.role)) data.slotRoles = sections.map(s => s.role || '');
     return data;
   }
 
@@ -3881,7 +4063,7 @@
       && item.root.isConnected && (run.exam ? alphaExamRoute()?.paper === run.exam
         : run.dialog.querySelector('.exercise-nav-btn.current')?.textContent.trim() === item.number
           && alphaIdentity(item.root, item.number).matches !== false)
-      && keyRevision === revision && GM_getValue(API_KEY, '') === key;
+      && keyRevision === revision && activeKey() === key;
     run.busy = true;
     const attempt = ++item.attempts;
     const source = `AlphaCoding 第 ${item.number} 题`;
@@ -3918,7 +4100,7 @@
         item.upgradeReview = null;
       }
       const result = await askDeepSeek(prompt, key, program ? 'program' : short ? 'text' : true, program ? 6000 : attempt === 1 ? 1500 : 3000,
-        { source, attempt, think: attempt > 1 });
+        { source, attempt, think: attempt > 1 || !!(run.exam && program && data.answerSlots.length > 1) });
       if (!current()) return;
       if (short) {
         const { values, issue } = workTextAnswers(result, data.answerSlots, question);
@@ -3974,7 +4156,7 @@
   }
 
   function alphaStart(run, item, question) {
-    const key = GM_getValue(API_KEY, '');
+    const key = activeKey();
     if (!key || authFailed || balanceLow) {
       alphaStatus(authFailed ? authNotice : balanceLow ? 'DeepSeek 余额不足，请充值后复查。' : '请在设置中添加 DeepSeek 密钥。');
       return;
@@ -4549,6 +4731,11 @@
   }
 
   // 只对题干消除 Markdown 展示差异。答案按原始字符串保存和比较，不能 trim。
+  function bankIdentity(e) {
+    const options = e.options?.map(s => s.replace(/---/g, '—')).sort();
+    return JSON.stringify([alphaMockKey(e.type, e.stem), options, e.file, e.starter?.replace(/\r\n?/g, '\n')]);
+  }
+
   function alphaMockKey(type, text) {
     const title = text.replace(/\r\n?/g, '\n').replace(/^ *\x60\x60\x60[\w+-]* *$/gm, '')
       .replace(/^#{1,6}[ \t]+/gm, '').replace(/\x60([^\x60\n]+)\x60/g, '$1')
@@ -4633,7 +4820,7 @@
   }
 
   // 从成绩 JSON 白名单提取，绝不持久化整份响应、账户、试卷编号或考生作答。
-  function alphaMockBank(items) {
+  function alphaMockBank(items, fromResult = false) {
     const index = new Map();
     for (const entry of items) {
       if (!entry) continue;
@@ -4649,7 +4836,7 @@
         if (typeof answer !== 'string' || !answer.trim() || answer.length > 60000) continue;
         value.answer = answer;
         if (type === 'program') {
-          if (typeof starter !== 'string' || starter.length > 60000 || !file || starter === answer) continue;
+          if (!(fromResult && starter === null) && (typeof starter !== 'string' || starter.length > 60000 || starter === answer)) continue;
           const name = alphaJavaName(answer);
           if (!name || name + '.java' !== file) continue;
           Object.assign(value, { file, starter });
@@ -4660,6 +4847,21 @@
       else index.set(key, value);
     }
     return [...index.values()].filter(Boolean);
+  }
+
+  function alphaMergeReferences(items) {
+    const previous = GM_getValue(MOCK_KEY, []);
+    const key = e => JSON.stringify([alphaMockKey(e.type, e.stem), e.options, e.file]);
+    const index = new Map(previous.map(e => [key(e), e]));
+    for (const item of items) {
+      const id = key(item);
+      // 已经有带原始模板的参考时，不用成绩页里缺少模板的版本覆盖它。
+      if (item.type === 'program' && item.starter == null && index.get(id)?.starter != null) continue;
+      index.set(id, item);
+    }
+    const merged = [...index.values()];
+    if (JSON.stringify(merged) !== JSON.stringify(previous)) GM_setValue(MOCK_KEY, merged);
+    return merged.length - previous.length;
   }
 
   function setupMockTools() {
@@ -4686,6 +4888,7 @@
         : '当前页还没有可核对的简答记录。';
     };
     GM_registerMenuCommand('单题卷对照 · 导入参考或核对成绩', () => {
+      count();
       mockPanelOpen = true;
       host.hidden = false;
       setCollapsed(false);
@@ -4716,7 +4919,7 @@
             }
             const items = alphaMockBank(input?.format === 'alpha-mock-1' ? input.items : alphaMockPaper(input).items);
             if (!items.length) throw Error('empty');
-            GM_setValue(MOCK_KEY, items);
+            alphaMergeReferences(items);
             count();
             report.textContent = '已导入。从下一道尚未开始的题目生效。';
           } catch {
@@ -4730,6 +4933,55 @@
   }
 
   // 单题试卷的路径是卷号 / 分组下标 / 组内下标，答题卡和题头用全卷题号。
+  function bankEnabled() {
+    return isAlpha && alphaExamRoute() && lan?.until > Date.now() && GM_getValue(LAN_COMPARE, true);
+  }
+
+  async function lookupExam(run, item, q) {
+    const token = lan.token;
+    const options = q.choices && alphaOptionTexts(q.data.options.map(o => o.body ?? o.text));
+    const entry = { type: q.type, stem: q.data.stem, options, file: q.data.file,
+      starter: q.type === 'program' ? q.value : undefined };
+    run.busy = true;
+    item.lookup = { signature: q.signature, value: q.value, token };
+    try {
+      if (q.images.length || (q.choices && !options) || (q.type === 'program' && !q.data.file.endsWith('.java'))) return;
+      if (Date.now() < (run.offlineUntil || 0)) return;
+      const hash = hexBytes(await crypto.subtle.digest('SHA-256', utf8(bankIdentity(entry))));
+      if (alphaRun !== run || run.item !== item || !bankEnabled() || token !== lan.token) return;
+      const result = await lanRequest('lookup', { hash }, token, 2500);
+      if (alphaRun !== run || run.item !== item || !bankEnabled() || token !== lan.token) return;
+      const ref = result.entry;
+      if (ref && bankIdentity(ref) === bankIdentity(entry)) {
+        item.lookup.ref = alphaMockMatch(q, [ref]);
+      }
+      trace('AlphaCoding 试卷', '第 ' + item.number + ' 题' + (item.lookup.ref ? '匹配服务器参考。' : '未匹配服务器参考。'));
+    } catch {
+      run.offlineUntil = Date.now() + 30000;
+      trace('AlphaCoding 试卷', '局域网题库暂不可用，继续原有流程。', 'WARN');
+    } finally {
+      run.busy = false;
+      scheduleInspection();
+    }
+  }
+
+  function alphaFullView(run) {
+    const page = document.querySelector('.subject_container');
+    if (!visible(page) || visible(page.querySelector('.loading'))) return;
+    const cards = [...page.querySelectorAll('.sunject_result dd span[id^=subject_order]')];
+    const card = cards.find(c => c.id === run.fullTarget) ||
+      cards.find(c => c.classList.contains('not') && !run.review.has(c.textContent.trim())) || cards[0];
+    if (!card) return;
+    const number = card.textContent.trim();
+    if (!/^\d+$/.test(number) || card.id !== 'subject_order' + number || !card.matches('.not,.wait,.finish')) return;
+    const root = page.querySelector('.per-question#subject' + number);
+    if (!visible(root)) return;
+    const order = root.querySelector('.question_order,.question-order')?.textContent.trim().replace(/[.．]$/, '');
+    if (order && order !== number) return;
+    run.fullTarget = card.id;
+    return { page, root, card, number, cards, kind: card.closest('.sunject_result').querySelector('dt')?.textContent.trim() };
+  }
+
   function alphaExamView(route) {
     const page = document.querySelector('.single-exercise-exam');
     const root = page?.querySelector('.single_sub_left .single_show > .subject_box');
@@ -4748,23 +5000,54 @@
     const hints = [];
     const mask = alphaJavaMask(code, hints, true);
     const types = alphaJavaParts(mask)?.filter(p => p.open >= 0 && /\b(class|interface)\s+/.test(p.header));
-    if (!types || types.length < 2) return alphaProgramLayout(code, file, stem);
+    if (!types?.length || !hints.length || /\/[*/][ \t*-]*(begin|end)\b/i.test(code)) return alphaProgramLayout(code, file, stem);
     if (alphaJavaName(code) + '.java' !== file) return null;
-    // 同一文件可含接口、辅助类和主类。每个类或方法只在末尾的独立指令后插入一次。
+    // 同时处理类成员和方法体。每个缺口保留所属作用域，避免把构造器填进 main。
     const sections = [];
-    const append = (from, end) => {
-      const at = hints.findLast(pos => pos >= from && pos < end);
-      if (at != null && !mask.slice(at, end - 1).trim()) sections.push({ from: at, to: at, body: '' });
+    const append = (from, to, role = '') => {
+      const at = hints.findLast(pos => pos >= from && pos <= to);
+      if (at == null || !/^\s*(?:[\w$]+\s*\.\s*close\s*\(\s*\)\s*;\s*)?$/.test(mask.slice(at, to))) return;
+      let start = code.lastIndexOf('\n', at - 2) + 1;
+      const line = code.slice(start, at);
+      const indent = line.match(/^([ \t]*)\/\//)?.[1];
+      if (indent != null) {
+        for (const pos of hints.slice().reverse()) {
+          if (pos < from || pos > start || code.slice(pos, start).trim()) continue;
+          const head = code.lastIndexOf('\n', pos - 2) + 1;
+          if (/^\s*\/\//.test(code.slice(head, pos))) start = head;
+        }
+      }
+      sections.push({ from: at, to: at, body: '', role, ...(indent != null ? { start, indent } : {}) });
     };
     for (const type of types) {
       const members = alphaJavaParts(mask, type.open + 1, type.end - 1);
       if (!members) return null;
+      const className = type.header.match(/\bclass\s+([\w$]+)/)?.[1];
+      let previous = type.open + 1;
       for (const m of members) {
+        if (/\bstatic\s+void\s+main\s*\(/.test(m.header) &&
+            /\/\/\s*定义(?:构造方法|构造器|.*?方法)/.test(code.slice(previous, m.start))) {
+          const gap = code.slice(previous, m.start);
+          const requested = [...gap.matchAll(/\/\/\s*定义\s*([\w$]+)\s*方法/g)].map(x => x[1]);
+          if (/定义构造(?:方法|器)/.test(gap)) requested.push(className);
+          const missing = requested.filter(name => name && !members.some(p => p.header.split('(')[0].trim().split(/\s+/).at(-1) === name));
+          if (missing.length && missing.length === requested.length) append(previous, m.start, 'members:' + missing.join(','));
+        }
+        previous = m.end;
         if (m.open >= 0 && !m.header.includes('=') && /\)\s*(?:throws\s+[\w$.,\s]+)?$/.test(m.header)) {
-          append(m.open + 1, m.end);
+          const first = hints.find(pos => pos > m.open && pos < m.end);
+          if (first && className && m.header.split('(')[0].trim().split(/\s+/).at(-1) === className &&
+              !mask.slice(m.open + 1, first).trim() && /调用父类构造/.test(code.slice(m.open + 1, first))
+              && !/^\s*(?:super|this)\s*\(/.test(mask.slice(first, m.end))) {
+            append(m.open + 1, first, 'super');
+          } else append(m.open + 1, m.end - 1);
         }
       }
-      append(members.at(-1)?.end ?? type.open + 1, type.end);
+      append(previous, type.end - 1);
+    }
+    if (types.length === 1 && !sections.some(s => s.role)) {
+      const standard = alphaProgramLayout(code, file, stem);
+      if (!sections.length || standard?.mode === 'classBody' || standard?.sections.length > sections.length) return standard;
     }
     return sections.length ? { mode: 'slots', sections } : null;
   }
@@ -4778,8 +5061,9 @@
     const i = names.length ? names.indexOf(target) : 0;
     // iView 的 TabPane 与文件标签同序，未激活的编辑器也有独立的 CodeMirror 实例。
     if (!visible(pane) || (!names.length && !visible(wrappers[i]))) return;
+    const scope = pane.closest('.per-question')?.id;
     const editor = wrappers[i].CodeMirror ?? pageWindow(document).document
-      .querySelectorAll('.single_show .programming_codemirror .CodeMirror')[i]?.CodeMirror;
+      .querySelectorAll((scope ? '#' + scope : '.single_show') + ' .programming_codemirror .CodeMirror')[i]?.CodeMirror;
     if (!editor?.getValue || !editor.replaceRange || !editor.posFromIndex || editor.getOption('readOnly')) return;
     const code = editor.getValue('\n');
     const mode = editor.getOption('mode');
@@ -4790,22 +5074,56 @@
     if (file && (!target || target === file)) return { file, code, editor };
   }
 
-  function alphaMockMatch(q) {
+  // 成绩页缺少初始模板，逐段检查参考程序是否保留所有非填空行。
+  function alphaReferenceFits(q, answer) {
+    const layout = alphaExamLayout(q.value, q.data.file, q.data.stem);
+    if (!layout || layout.sections.some(s => s.body.trim())) return false;
+    if (layout.mode === 'file') return !alphaJavaMask(q.value).trim();
+    if (layout.sections.some(s => s.start == null)) return false;
+    const lines = text => text.split('\n').map(s => s.trim()).filter(Boolean);
+    const target = lines(answer);
+    let cursor = 0, offset = 0;
+    for (let i = 0; i <= layout.sections.length; i++) {
+      const gap = layout.sections[i];
+      const block = lines(q.value.slice(offset, gap?.start ?? q.value.length));
+      if (!block.length) return false;
+      if (i) {
+        const next = gap ? target.findIndex((line, j) => j > cursor && line === block[0] &&
+          block.every((s, k) => target[j + k] === s)) : target.length - block.length;
+        if (next <= cursor) return false;
+        cursor = next;
+      }
+      if (block.some((line, j) => target[cursor + j] !== line)) return false;
+      cursor += block.length;
+      offset = gap?.to;
+    }
+    return true;
+  }
+
+  function alphaMockMatch(q, bank = GM_getValue(MOCK_KEY, [])) {
     if (q.images.length) return;
     const key = alphaMockKey(q.type, q.data.stem);
-    const entries = GM_getValue(MOCK_KEY, []).filter(e => e.type === q.type && alphaMockKey(e.type, e.stem) === key);
+    const entries = bank.filter(e => e.type === q.type && alphaMockKey(e.type, e.stem) === key);
     if (!entries.length) return;
     if (q.type === 'short') return entries[0];
     if (q.choices) {
       const current = alphaOptionTexts(q.data.options.map(o => o.body ?? o.text));
       if (!current) return;
-      const entry = entries.find(e => e.options.length === current.length && current.every(s => e.options.includes(s)));
-      if (!entry) return;
-      const ids = current.flatMap((text, i) => entry.answers.includes(text) ? [i + 1] : []);
-      if (ids.length && ids.length === entry.answers.length) return { ids };
+      // Markdown 排版可能把三个连字符显示为长破折号。只有映射仍为一一对应时才能复用。
+      for (const normalize of [s => s, s => s.replace(/---/g, '—')]) {
+        const texts = current.map(normalize);
+        if (new Set(texts).size !== current.length) continue;
+        const matched = entries.filter(e => e.options.length === texts.length && e.options.every(s => texts.includes(normalize(s)))
+          && new Set(e.options.map(normalize)).size === texts.length);
+        if (matched.length !== 1) continue;
+        const answers = matched[0].answers.map(normalize);
+        const ids = texts.flatMap((text, i) => answers.includes(text) ? [i + 1] : []);
+        if (ids.length && ids.length === answers.length) return { ids };
+      }
       return;
     }
-    return entries.find(e => e.file === q.data.file && e.starter.replace(/\r\n?/g, '\n') === q.value);
+    return entries.find(e => e.file === q.data.file && (e.starter === null
+      ? alphaReferenceFits(q, e.answer) : e.starter.replace(/\r\n?/g, '\n') === q.value));
   }
 
   function readAlphaExam(view) {
@@ -4873,7 +5191,13 @@
       editor.operation(() => editor.replaceRange(text, editor.posFromIndex(0), editor.posFromIndex(q.value.length), '+input'));
       return editor.getValue('\n') === text ? text : null;
     }
-    return alphaWriteProgram({ editor: q.editor, code: q.value, sections: item.layout.sections }, answer);
+    const sections = item.layout.sections.map(s => s.start == null ? s : { ...s, from: s.start });
+    const formatted = answer.map((value, i) => {
+      const indent = sections[i].indent;
+      if (indent == null) return value;
+      return value.trim().split('\n').map((line, n) => n && line.startsWith(indent) ? line : indent + line).join('\n');
+    });
+    return alphaWriteProgram({ editor: q.editor, code: q.value, sections }, formatted);
   }
 
   function alphaRecheckTemplate(run, card) {
@@ -4897,6 +5221,13 @@
     if (!autoSubmitEnabled()) { alphaStatus('第 ' + number + ' 题已保留，请手动切题。'); return; }
     if (item.moving) {
       if (Date.now() - item.moving > 6000) alphaStatus('页面尚未切题，请检查页面提示或手动切换。');
+      return;
+    }
+    if (run.fullTarget) {
+      if (target !== card) {
+        run.fullTarget = target.id;
+        scheduleInspection();
+      }
       return;
     }
     const next = [...page.querySelectorAll('.btn_group_right button')].find(b => b.textContent.trim() === '下一题');
@@ -4924,10 +5255,10 @@
       alphaStatus('等待你处理试卷弹窗。');
       return;
     }
-    const view = alphaExamView(route);
+    const view = route.full ? alphaFullView(run) : alphaExamView(route);
     if (!view) { alphaStatus('等待试卷题号与答题卡同步。'); return; }
     const { root, number, card } = view;
-    if (run.recheck == null) run.recheck = GM_getValue(MOCK_KEY, []).some(e => e.type === 'program');
+    if (run.recheck == null) run.recheck = !!bankEnabled() || GM_getValue(MOCK_KEY, []).some(e => e.type === 'program');
     const label = '第 ' + number + ' 题';
     if (run.path !== location.pathname || run.item?.root !== root || run.item.number !== number) {
       run.path = location.pathname;
@@ -4953,7 +5284,6 @@
     }
     if (!q) { alphaStatus(label + ' 等待题面加载。'); return; }
     if (!item.signature) {
-      const ref = alphaMockMatch(q);
       if (q.type !== 'program' && q.value.trim()) {
         item.manual = '已有答案，保留原内容，请核对后切题。';
         alphaStatus(label + ' ' + item.manual);
@@ -4966,10 +5296,23 @@
           item.templateAt = Date.now();
           return;
         }
-        if (Date.now() - item.templateAt < 350) return;
+        if (Date.now() - item.templateAt < (q.value ? 350 : 1300)) return;
+      }
+      if (item.lookup && (item.lookup.signature !== q.signature || item.lookup.value !== q.value)) {
+        item.manual = '题库查询期间题面或答案发生变化，已保留。';
+        return;
+      }
+      if (bankEnabled() && !item.lookup) {
+        alphaStatus(label + ' 正在比较局域网题库…');
+        void lookupExam(run, item, q);
+        return;
+      }
+      const remote = bankEnabled() && item.lookup?.token === lan.token && item.lookup.ref;
+      const ref = remote || alphaMockMatch(q);
+      if (q.type === 'program') {
         if (card.classList.contains('finish')) {
           run.checked.add(number);
-          if (!ref || !q.value.trim()) { alphaExamAdvance(run, view); return; }
+          if (!ref || ref.starter == null || (!q.value.trim() && !root.querySelector('.multi-files-code-show .ivu-tabs-tab'))) { alphaExamAdvance(run, view); return; }
           item.repairStarter = true;
         }
         if (!ref) item.layout = alphaExamLayout(q.value, q.data.file, q.data.stem);
@@ -4982,7 +5325,7 @@
         item.answer = ref.ids ?? [ref.answer];
         item.reference = true;
         trace('AlphaCoding 单题卷', label + (ref.ids ? ' 按参考正文匹配当前选项'
-          : q.type === 'short' ? ' 匹配本机简答，保留原文与格式' : ' 题干、文件名和初始模板均匹配'));
+          : q.type === 'short' ? ' 匹配简答，保留原文与格式' : ' 题干、文件名和模板已核对'));
       }
       item.signature = q.signature;
       item.expected = q.value;
@@ -5188,6 +5531,8 @@
   }
 
   function inspectPage() {
+    restoreLan();
+    if (restoring || lanBusy) return;
     const examRoute = isAlpha && alphaExamRoute();
     if (isAlpha) {
       if (!examRoute && !ALPHA_TASK_PATH.test(location.pathname)) {
@@ -5205,9 +5550,9 @@
       const delay = String(GM_getValue('answerDelaySeconds', 0));
       if (answerDelay.value !== delay) answerDelay.value = delay;
     }
-    const failed = GM_getValue('deepseekAuthFailed', false);
-    const low = GM_getValue('deepseekBalanceLow', false);
-    if (authFailed !== failed || balanceLow !== low || keyEditor.hidden !== Boolean(GM_getValue(API_KEY, ''))) {
+    const failed = lan?.key ? authFailed : GM_getValue('deepseekAuthFailed', false);
+    const low = lan?.key ? balanceLow : GM_getValue('deepseekBalanceLow', false);
+    if (authFailed !== failed || balanceLow !== low || keyEditor.hidden !== Boolean(activeKey())) {
       authFailed = failed;
       balanceLow = low;
       showKeyView(!keyConfirmation.hidden);
@@ -5654,7 +5999,7 @@
       return;
     }
     if (hasDraft) { setStatus(courseStatus, '已保留回复草稿和附件，请核对后手动发表。'); return; }
-    if (!GM_getValue(API_KEY, '')) { setStatus(courseStatus, '请在设置中添加 DeepSeek 密钥以生成讨论回复。'); return; }
+    if (!activeKey()) { setStatus(courseStatus, '请在设置中添加 DeepSeek 密钥以生成讨论回复。'); return; }
     if (authFailed) { setStatus(courseStatus, authNotice); return; }
     if (balanceLow) { setStatus(courseStatus, 'DeepSeek 余额不足，等待设置中复查。'); return; }
     if (!topicTried && handedOff && record.phase === 'open' && Date.now() - record.at < 120000) {
@@ -5686,7 +6031,7 @@
         const content = () => JSON.stringify({ title: title.innerText.trim(), body: body.innerText.trim(),
           illustrations: [...body.querySelectorAll('img[alt]')].map(img => img.alt.trim()) });
         const prompt = content();
-        const key = GM_getValue(API_KEY, '');
+        const key = activeKey();
         if (!key) return;
         setStatus(courseStatus, '正在根据话题正文生成回复。');
         const response = await askDeepSeek(prompt, key, 'discussion', 1200);
@@ -5700,7 +6045,7 @@
         if (location.href !== topicUrl.href || current.field !== field || current.title !== title || current.body !== body
             || !usable(field) || field.readOnly
             || current.hasDraft || content() !== prompt || current.closed || current.participated
-            || latest?.token !== record?.token || latest?.phase !== record?.phase || GM_getValue(API_KEY, '') !== key) return;
+            || latest?.token !== record?.token || latest?.phase !== record?.phase || activeKey() !== key) return;
         const text = reply.trim();
         field.value = text;
         for (const type of ['input', 'keyup', 'change']) field.dispatchEvent(new Event(type, { bubbles: true }));

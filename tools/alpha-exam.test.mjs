@@ -21,7 +21,7 @@ async function fixture(t, options = {}) {
   });
   await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' }));
   await page.goto('https://sxgxy.alphacoding.cn/exam/');
-  await page.evaluate(opts => {
+  await page.evaluate(async opts => {
     const state = window.state = { deepseekApiKey: 'test', autoSubmit: opts.auto ?? true };
     if (opts.refs) state.alphaMockReferences = opts.refs;
     const log = window.log = { requests: [], moves: [], saved: [], forbidden: [] };
@@ -29,7 +29,27 @@ async function fixture(t, options = {}) {
     window.GM_setValue = (key, value) => { state[key] = value; };
     window.GM_registerMenuCommand = () => {};
     window.GM_info = { script: { version: 'test' } };
+    if (opts.lan) {
+      log.lan = [];
+      const key = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(48),'AES-GCM',false,['encrypt']);
+      const iv = new Uint8Array(12);
+      const bytes = s => new TextEncoder().encode(s);
+      const sealed = await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:bytes('fixture')},key,
+        bytes(btoa('0'.repeat(32))));
+      state.lanAccount3 = {sealed:btoa(String.fromCharCode(...iv,...new Uint8Array(sealed))), token:'test-session', until:Date.now()+60000};
+      state.lanCompare3 = opts.compare ?? true;
+    }
     window.GM_xmlhttpRequest = request => {
+      const url = new URL(request.url);
+      if (url.hostname === 'cunyu-study.duckdns.org') {
+        log.lan.push([url.pathname, Object.keys(JSON.parse(request.data))]);
+        if(url.pathname === '/lookup' && opts.lan === 'offline') return request.onerror();
+        const result = url.pathname === '/session' ? {name:'fixture',wrap:btoa('0'.repeat(32)),count:1}
+          : {entry:{type:'short',stem:'测试短题',answer:'参考原文\n下一行'}};
+        request.onload({status:200,responseText:JSON.stringify(result)});
+        return;
+      }
+      if (url.hostname !== 'api.deepseek.com') throw Error('unexpected model host');
       const data = JSON.parse(JSON.parse(request.data).messages[1].content);
       log.requests.push(data);
       const answer = data.type === '编程' ? { answers: { 1: 'return 7;' } }
@@ -109,10 +129,41 @@ async function fixture(t, options = {}) {
       if (e.target.matches('button:not(#save):not(#next)')) log.forbidden.push(e.target.textContent);
     });
     render(opts.start ?? 1, opts.path);
+    if (opts.full) {
+      history.replaceState({}, '', '/exam/examMode/123?status=exam');
+      document.querySelector('.single-exercise-exam').className = 'subject_container';
+      for (let n = 1; n <= 5; n++) {
+        render(n, location.pathname + location.search);
+        const root = box.firstChild;
+        root.id = 'subject' + n;
+        root.classList.add('per-question');
+        box.parentNode.append(root);
+      }
+    }
   }, options);
   await page.addScriptTag({ content: source });
   return page;
 }
+
+test('整卷分别填写每个题块，只点本题保存并保持原有密钥', async t => {
+  const page = await fixture(t, { full: true });
+  await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('手动交卷'), null, { timeout: 15000 });
+  const out = await page.evaluate(() => ({ log, state }));
+  assert.deepEqual(out.log.saved.map(x => x[0]), [1, 2, 2, 3, 4, 5]);
+  assert.deepEqual(out.log.forbidden, []);
+  assert.equal(out.state.deepseekApiKey, 'test');
+  assert.equal(out.state.lanAccount3, undefined);
+});
+
+test('已答多文件题的指定空模板可补全，保留其他文件', async t => {
+  const stem = '完成Example类', answer = 'public class Example {}';
+  const page = await fixture(t, { start: 5, files: true, code: '', stems: { 5: stem },
+    refs: [{type:'program',file:'Example.java',stem,starter:'',answer}],
+    cards: {1:'finish',2:'finish',3:'finish',4:'finish',5:'finish'} });
+  await page.waitForFunction(() => log.saved.length);
+  assert.deepEqual(await page.evaluate(() => log.saved), [[5, answer]]);
+  assert.equal(await page.evaluate(() => document.querySelector('.CodeMirror').CodeMirror.getValue()), '测试文件');
+});
 
 test('单题页跨组作答，回读选项、简答和代码，只保存本题，保留标准输入', async t => {
   const page = await fixture(t);
@@ -200,5 +251,17 @@ for (const failure of ['lost', 'error']) {
     await page.waitForFunction(() => log.saved.length);
     await page.waitForTimeout(1450);
     assert.deepEqual(await page.evaluate(() => [log.requests.length, log.moves, log.saved, log.forbidden]), [1, [], [[1, 2]], []]);
+  });
+}
+
+for (const mode of ['hit','offline','disabled']) {
+  test('局域网题库只发指纹，离线或关闭时直连模型 ' + mode, async t => {
+    const page = await fixture(t, {start:4, stems:{4:'测试短题'}, lan:mode, compare:mode!=='disabled',
+      cards:{1:'finish',2:'finish',3:'finish',5:'finish'}});
+    await page.waitForFunction(() => log.saved.length, null, {timeout:8000});
+    const log = await page.evaluate(() => window.log);
+    assert.deepEqual(log.lan, mode==='disabled' ? [['/session',[]]] : [['/session',[]],['/lookup',['hash']]]);
+    assert.equal(log.requests.length, mode==='hit'?0:1);
+    assert.deepEqual(log.saved,[[4,mode==='hit'?'参考原文\n下一行':'第一行\n第二行']]);
   });
 }
