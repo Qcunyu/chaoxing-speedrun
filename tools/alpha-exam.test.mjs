@@ -22,6 +22,11 @@ async function fixture(t, options = {}) {
   await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' }));
   await page.goto('https://sxgxy.alphacoding.cn/exam/');
   await page.evaluate(async opts => {
+    // 测试页保留面板句柄，检查设置操作和导出内容，发布脚本仍使用封闭的 Shadow DOM。
+    const attach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (options) {
+      return window.testPanel = attach.call(this, options);
+    };
     const state = window.state = { deepseekApiKey: 'test', autoSubmit: opts.auto ?? true };
     if (opts.refs) state.alphaMockReferences = opts.refs;
     const log = window.log = { requests: [], moves: [], saved: [], forbidden: [] };
@@ -45,14 +50,14 @@ async function fixture(t, options = {}) {
         log.lan.push([url.pathname, Object.keys(JSON.parse(request.data))]);
         if(url.pathname === '/lookup' && opts.lan === 'offline') return request.onerror();
         const result = url.pathname === '/session' ? {name:'fixture',wrap:btoa('0'.repeat(32)),count:1}
-          : {entry:{type:'short',stem:'测试短题',answer:'参考原文\n下一行'}};
+          : {entry:{type:'short',stem:'测试短题',answer:opts.lan === 'invalid' ? '  ' : '参考原文\n下一行'}};
         request.onload({status:200,responseText:JSON.stringify(result)});
         return;
       }
       if (url.hostname !== 'api.deepseek.com') throw Error('unexpected model host');
       const data = JSON.parse(JSON.parse(request.data).messages[1].content);
       log.requests.push(data);
-      const answer = data.type === '编程' ? { answers: { 1: 'return 7;' } }
+      const answer = data.type === '编程' ? { answers: opts.fragments?.[log.requests.length - 1] ?? { 1: 'return 7;' } }
         : data.type === '简答' ? { answers: { 1: '第一行\n第二行' } }
         : { optionIds: data.type === '多选' ? [1, 3] : [2] };
       setTimeout(() => request.onload({ status: 200, responseText: JSON.stringify({
@@ -227,6 +232,37 @@ test('编程代码已写好时保留原文，完成其余试题后列出待核�
   assert.deepEqual(await page.evaluate(() => [log.requests.length, log.moves, log.saved, log.forbidden]), [1, [1], [[1, 2]], []]);
 });
 
+test('同类定义与调用分两处补全，首次漏答时整题重试，完整后只保存一次', async t => {
+  const code = ['public class Example {', '    // 请在此处定义 twice 方法',
+    '    public static void main(String[] args) {', '        int n = 6;',
+    '        // 请调用 twice 方法并输出结果', '    }', '}'].join('\n');
+  const method = 'static int twice(int n) {return n * 2;}';
+  const call = 'System.out.println(Example.twice(n));';
+  const page = await fixture(t, { start: 5, code, fragments: [{ 1: method }, { 1: method, 2: call }],
+    cards: { 1: 'finish', 2: 'finish', 3: 'finish', 4: 'finish' } });
+  await page.waitForFunction(() => log.saved.length, null, { timeout: 12000 });
+  const { requests, saved, forbidden } = await page.evaluate(() => log);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0].slotRoles, ['members:static twice', 'call-print:twice']);
+  assert.deepEqual(saved, [[5, code.replace('// 请在此处定义 twice 方法', method).replace('// 请调用 twice 方法并输出结果', call)]]);
+  assert.deepEqual(forbidden, []);
+});
+
+for (const fromBank of [true, false]) {
+  test((fromBank ? '题库' : 'AI') + '代码按纯整数样例保存，保留参考原文', async t => {
+    const code = 'public class Example {\n    public static void main(String[] a){\n        // 请在此处补全代码\n    }\n}';
+    const stem = '测试整数\n输入示例\n5\n输出示例\n10';
+    const part = 'int x=10; System.out.println(x+"个单位");';
+    const answer = code.replace('// 请在此处补全代码', part);
+    const refs = fromBank ? [{ type: 'program', file: 'Example.java', stem, starter: code, answer }] : [];
+    const page = await fixture(t, { start: 5, code, stems: { 5: stem }, refs, fragments: [{ 1: part }],
+      cards: { 1: 'finish', 2: 'finish', 3: 'finish', 4: 'finish' } });
+    await page.waitForFunction(() => log.saved.length, null, { timeout: 8000 });
+    const out = await page.evaluate(() => [log.requests.length, log.saved, state.alphaMockReferences]);
+    assert.deepEqual(out, [fromBank ? 0 : 1, [[5, answer.replace('+"个单位"', '')]], refs]);
+  });
+}
+
 test('自动提交关闭时不点编程保存按钮，恢复后只保存一次', async t => {
   const page = await fixture(t, { start: 5, auto: false, cards: { 1: 'finish', 2: 'finish', 3: 'finish', 4: 'finish' } });
   await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('手动切题'), null, { timeout: 5000 });
@@ -254,7 +290,33 @@ for (const failure of ['lost', 'error']) {
   });
 }
 
-for (const mode of ['hit','offline','disabled']) {
+test('一个标签页确认重置前，另一个标签页已经换了密钥，保留最新设置', async t => {
+  const page = await fixture(t, { path: '/exam/' });
+  const result = await page.evaluate(() => {
+    testPanel.getElementById('reset-key').click();
+    state.deepseekApiKey = 'new-test-key';
+    testPanel.getElementById('confirm-key-reset').click();
+    return state.deepseekApiKey;
+  });
+  assert.equal(result, 'new-test-key');
+});
+
+for (const full of [true, false]) {
+  test((full ? '整卷' : '单题卷') + '导出当前编程题源码，排除其他文件和敏感内容', async t => {
+    const code = 'public class Example {\n    String password = "private demo";\n    int n = 42;\n}';
+    const page = await fixture(t, { full, start: 5, auto: false, code, files: true, stems: { 5: '完成 Example 类' },
+      cards: { 1: 'finish', 2: 'finish', 3: 'finish', 4: 'finish' } });
+    const download = page.waitForEvent('download', { timeout: 5000 });
+    await page.evaluate(() => testPanel.getElementById('export-html').click());
+    const source = readFileSync(await (await download).path(), 'utf8');
+    assert.match(source, /第 5 题 · Example\.java/);
+    assert.match(source, /int n = 42/);
+    assert.doesNotMatch(source, /private demo|测试文件|deepseekApiKey/);
+    assert.deepEqual(await page.evaluate(() => log.saved), []);
+  });
+}
+
+for (const mode of ['hit','offline','disabled','invalid']) {
   test('局域网题库只发指纹，离线或关闭时直连模型 ' + mode, async t => {
     const page = await fixture(t, {start:4, stems:{4:'测试短题'}, lan:mode, compare:mode!=='disabled',
       cards:{1:'finish',2:'finish',3:'finish',5:'finish'}});

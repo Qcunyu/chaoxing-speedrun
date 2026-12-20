@@ -12,15 +12,29 @@ const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaS
   'alphaPreparedDraft', 'alphaJavaParts', 'alphaJavaMask', 'alphaJavaScope', 'alphaJavaIssue',
   'alphaMisplacedMembers', 'alphaApplyRepair', 'alphaHasJavaDeclaration',
   'alphaMockKey', 'alphaMockEntry', 'alphaMockPaper', 'alphaScoreRow', 'alphaMockBank', 'alphaMockMatch',
-  'alphaJavaName', 'alphaExamLayout', 'alphaTargetFile', 'alphaOptionTexts',
+  'alphaIntegerOutput', 'alphaJavaName', 'alphaExamLayout', 'alphaTargetFile', 'alphaOptionTexts',
   'alphaReferenceFits', 'alphaMergeReferences', 'alphaExamWrite',
-  'appendAlphaSource', 'safeReportText', 'alphaProgramEditor', 'alphaIdentity', 'alphaClaimReview',
+  'appendAlphaSource', 'safeReportText', 'alphaExamRoute', 'alphaProgramEditor', 'alphaIdentity', 'alphaClaimReview',
   'readAlphaQuestion', 'alphaShortAnswer', 'alphaShortEditor', 'alphaShortRecord', 'alphaResumeShort', 'answerText']
   .map(name => {
     const start = source.indexOf('  function ' + name + '(');
     assert.ok(start >= 0, name);
     return source.slice(start, source.indexOf('\n  }', start) + 4);
   }).join('\n');
+
+test('整数样例只修正单一整型变量的固定说明，不改带单位、混合或多个输出', () => {
+  const { ctx } = scenario();
+  const sample = '### 输入示例\n12\n### 输出示例\n3';
+  const code = 'int n = 3; System.out.println(n + "个单位");';
+  assert.equal(ctx.alphaIntegerOutput(code, sample), 'int n = 3; System.out.println(n);');
+  assert.equal(ctx.alphaIntegerOutput('long x = 2; System.out.print("合计：" + x);', '样例输出：-2'), 'long x = 2; System.out.print(x);');
+  for (const stem of ['', sample + '个单位', sample + '\n4', sample + '\n输入示例\n4\n输出示例\n1个单位']) {
+    assert.equal(ctx.alphaIntegerOutput(code, stem), code);
+  }
+  for (const other of [code + ' System.out.print(n);', '//' + code, code.replace('int', 'String'), code.replace('n +', 'n*2 +')]) {
+    assert.equal(ctx.alphaIntegerOutput(other, sample), other);
+  }
+});
 
 function scenario() {
   const clicks = [];
@@ -34,7 +48,7 @@ function scenario() {
   const ctx = {
     Date: { now: () => ctx.time }, time: 10000, requestSession: 'page1',
     alphaDelayUntil: until => { ctx.alphaWaitUntil = Math.max(ctx.alphaWaitUntil, until); },
-    location: { pathname: run.path, reload: () => clicks.push('刷新') }, alphaRun: run, alphaWaitUntil: 0,
+    URLSearchParams, location: { pathname: run.path, reload: () => clicks.push('刷新') }, alphaRun: run, alphaWaitUntil: 0,
     ALPHA_RESUME: 'resume', sessionStorage: {
       setItem(k, v) { this[k] = v; }, getItem(k) { return this[k]; }, removeItem(k) { delete this[k]; },
     },
@@ -153,6 +167,85 @@ test('同一模板可补类成员和入口调用，遗漏方法时要求重新�
   const answer = code.replace(/\/\/ 定义构造方法[\s\S]*?display 方法/, body).replace('// 创建对象并调用方法', call);
   assert.equal(ctx.alphaReferenceFits({value: code,data:{file,stem:''}}, answer), true);
   assert.equal(ctx.alphaReferenceFits({value: code.replace('int x;', 'int y;'),data:{file,stem:''}}, answer), false);
+});
+
+test('跨类补全静态方法及输出，拒绝缺方法、错调用和额外提示', () => {
+  const { ctx } = scenario();
+  const file = 'Entry.java';
+  const code = ['class Calc {', '    // 请在此处添加静态方法 twice', '}', 'public class Entry {',
+    '    public static void main(String[] args) {', '        int n = 6;',
+    '        // 调用 Calc.twice 并输出', '    }', '}'].join('\n');
+  const stem = '输出格式：一个整数。';
+  const layout = ctx.alphaExamLayout(code, file, stem);
+  const data = ctx.alphaProgramData({ code, file, sections: layout.sections }, stem, layout);
+  assert.equal(data.scopes.join(), 'class,method');
+  assert.equal(data.slotRoles.join(), 'members:static twice,call-print:Calc.twice');
+  const method = 'static int twice(int n) { return n * 2; }';
+  const print = 'System.out.println(Calc.twice(n));';
+  assert.equal(ctx.alphaJavaIssue(data, [method, print]), '');
+  assert.match(ctx.alphaJavaIssue(data, [method.replace('static ', ''), print]), /static/);
+  assert.match(ctx.alphaJavaIssue(data, [method.replace('twice', 'triple'), print]), /twice/);
+  for (const bad of ['Calc.twice(n);', 'System.out.println(n); // Calc.twice(n)',
+    'System.out.println("Calc.twice(n)");', 'System.out.println("结果为" + Calc.twice(n));']) {
+    assert.ok(ctx.alphaJavaIssue(data, [method, bad]), bad);
+  }
+  const partial = code.replace('添加静态方法 twice', '添加静态方法 twice\n    ' + method);
+  const rest = ctx.alphaExamLayout(partial, file, stem);
+  assert.equal(rest.sections.length, 1);
+  assert.equal(rest.sections[0].role, 'call-print:Calc.twice');
+  assert.equal(ctx.alphaExamLayout(partial.replace('并输出', '并输出\n        ' + print), file, stem), null);
+});
+
+test('同名抽象声明与具体实现分别检查，方法体不能只给注释', () => {
+  const { ctx } = scenario();
+  const file = 'Child.java';
+  const code = ['abstract class Base {', '    // 声明抽象方法 read', '}',
+    'public class Child extends Base {', '    // TODO: 实现 read 方法', '}'].join('\n');
+  const layout = ctx.alphaExamLayout(code, file, '');
+  const data = ctx.alphaProgramData({ code, file, sections: layout.sections }, '', layout);
+  const declaration = 'abstract int read();';
+  const body = '@Override int read(){return 1;}';
+  assert.equal(ctx.alphaJavaIssue(data, [declaration, body]), '');
+  assert.ok(ctx.alphaJavaIssue(data, [declaration, declaration]));
+  assert.ok(ctx.alphaJavaIssue(data, [declaration, '// 实现 read 方法']));
+});
+
+test('合并相同题干和文件名下的不同模板，精确匹配优先于页面推断', () => {
+  const { ctx } = scenario();
+  ctx.MOCK_KEY = 'refs';
+  const file = 'Entry.java', stem = '输出值';
+  const starter = 'public class Entry {\n    static int value() {\n        // TODO\n    }\n}';
+  const base = { type: 'program', file, stem, starter, answer: starter.replace('// TODO', 'return 1;') };
+  const alternate = { ...base, starter: starter.replace('value()', 'value(int x)'), answer: base.answer.replace('value()', 'value(int x)') };
+  const page = { ...base, starter: null, answer: base.answer.replace('1;', '2;') };
+  assert.equal(ctx.alphaMergeReferences([page, base, alternate]), 3);
+  assert.equal(ctx.alphaMergeReferences([{ ...base, starter: starter.replace(/\n/g, '\r\n') }]), 0);
+  for (const entry of [base, alternate]) {
+    const q = { type: 'program', value: entry.starter, data: { stem, file }, images: [] };
+    assert.equal(ctx.alphaMockMatch(q).answer, entry.answer);
+    assert.equal(ctx.alphaMockMatch({ ...q, value: entry.answer }), undefined);
+  }
+});
+
+test('课堂作业多处补全后，刷新复核仍保留两处的填写要求', () => {
+  const { ctx, run, item } = scenario();
+  const file = 'Box.java', stem = '调用静态方法';
+  let code = ['public class Box {', '    // 请在此处定义 inc 方法', '    public static void main(String[] args) {',
+    '        int n = 5;', '        // 请调用 inc 方法并输出结果', '    }', '}'].join('\n');
+  const layout = ctx.alphaExamLayout(code, file, stem, true);
+  const editor = { getValue: () => code, operation: f => f(), posFromIndex: i => i,
+    replaceRange: (v, a, b) => { code = code.slice(0,a) + v + code.slice(b); } };
+  const doc = { file, code, editor, sections: layout.sections };
+  const data = ctx.alphaProgramData(doc, stem, layout);
+  const values = ['static int inc(int n) {return n + 1;}', 'System.out.println(inc(n));'];
+  item.expected = ctx.alphaWriteProgram(doc, values);
+  item.program = { data, sections: doc.sections };
+  ctx.alphaRememberEdit(run, item);
+  const restored = ctx.alphaRestoreEdit(run, item, { code, file }, stem);
+  const retry = ctx.alphaProgramData({ code, file, sections: restored.sections }, stem, restored, true);
+  assert.equal(retry.slotRoles.join(), 'members:static inc,call-print:inc');
+  assert.match(ctx.alphaJavaIssue(retry, [values[0], 'System.out.println(n);']), /inc/);
+  assert.equal(ctx.alphaExamLayout(code, file, stem), null);
 });
 
 test('合并多次成绩不丢失旧题，三个连字符的显示差异不影响唯一选项', () => {
