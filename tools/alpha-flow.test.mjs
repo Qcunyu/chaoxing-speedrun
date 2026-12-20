@@ -227,6 +227,29 @@ test('合并相同题干和文件名下的不同模板，精确匹配优先于�
   }
 });
 
+test('跨类重写方法、空 setter 和 main 中读取输入必须分开填写，已完成部分不重复写', () => {
+  const { ctx } = scenario();
+  const file = 'Demo.java';
+  const code = ['class Item {', '    private int size;', '    public void setSize(int size) {',
+    '        // 使用 this 赋值', '    }', '    // 重写 toString 方法', '}', 'public class Demo {',
+    '    public static void main(String[] args) {', '        java.util.Scanner in = new java.util.Scanner(System.in);',
+    '        // 读取输入并输出结果', '    }', '}'].join('\n');
+  const layout = ctx.alphaExamLayout(code, file, '');
+  const data = ctx.alphaProgramData({ code, file, sections: layout.sections }, '', layout);
+  assert.equal(data.slotRoles.join(), 'assign:size,members:toString,read:in');
+  const method = '@Override public String toString() { return String.valueOf(size); }';
+  const call = 'Item obj = new Item(); obj.setSize(in.nextInt()); System.out.println(obj);';
+  const put = 'this.size = size;';
+  assert.equal(ctx.alphaJavaIssue(data, [put, method, call]), '');
+  assert.match(ctx.alphaJavaIssue(data, ['size = size;', method, call]), /this\.size/);
+  assert.match(ctx.alphaJavaIssue(data, [put, method, 'System.out.println(2);']), /读取输入/);
+  const partial = code.replace('// 使用 this 赋值', put).replace('// 重写 toString 方法', method);
+  assert.equal(ctx.alphaExamLayout(partial, file, '').sections.length, 1);
+  const full = partial.replace('// 读取输入并输出结果', call);
+  assert.equal(ctx.alphaExamLayout(full, file, ''), null);
+  assert.ok(ctx.alphaReferenceFits({ value: code, data: { file, stem: '' } }, full));
+});
+
 test('课堂作业多处补全后，刷新复核仍保留两处的填写要求', () => {
   const { ctx, run, item } = scenario();
   const file = 'Box.java', stem = '调用静态方法';
