@@ -125,13 +125,30 @@ async function fixture(t, options = {}) {
           getValue: () => code, getOption: name => name === 'mode' ? 'text/x-java' : false,
           operation: fn => fn(), posFromIndex: i => i, replaceRange: (v, a, b) => { code = code.slice(0, a) + v + code.slice(b); },
         };
-        root.querySelector('#save').onclick = () => save(code);
+        const launch = root.querySelector('.output button');
+        const status = document.createElement('p');
+        root.querySelector('.output').append(status);
+        status.textContent = opts.stale ? '运行状态：运行成功' : '运行状态：暂无运行';
+        launch.id = 'launch';
+        launch.onclick = () => {
+          window.launchCount = (window.launchCount || 0) + 1;
+          if (opts.stale) return;
+          launch.disabled = true;
+          status.textContent = '运行状态：运行中';
+          if (opts.early) cards[n].className = 'finish';
+          setTimeout(() => {
+            launch.disabled = false;
+            status.textContent = opts.compileError ? '运行状态：编译错误' : '运行状态：运行成功';
+            save(code);
+          }, opts.runDelay ?? 100);
+        };
+        root.querySelector('#save').onclick = () => log.forbidden.push('保存');
       }
       document.querySelector('#next').disabled = n === 5;
       document.querySelector('#next').onclick = () => { log.moves.push(n + 1); render(n + 1); };
     };
     document.addEventListener('click', e => {
-      if (e.target.matches('button:not(#save):not(#next)')) log.forbidden.push(e.target.textContent);
+      if (e.target.matches('button:not(#launch):not(#next)')) log.forbidden.push(e.target.textContent);
     });
     render(opts.start ?? 1, opts.path);
     if (opts.full) {
@@ -150,7 +167,36 @@ async function fixture(t, options = {}) {
   return page;
 }
 
-test('整卷分别填写每个题块，只点本题保存并保持原有密钥', async t => {
+test('答题卡已变色但内部类题仍是空模板，补全两处并运行', async t => {
+  const code = 'public class Example {\n  public static void main(String[] args) {\n    // 在此编写代码 \n  }\n}\nclass Box {\n  // 定义成员内部类 Worker\n}';
+  const call = 'new Box().new Worker().work();';
+  const inner = 'class Worker { void work() { System.out.println(1); } }';
+  const page = await fixture(t, { start: 5, code,
+    cards: { 1: 'finish', 2: 'finish', 3: 'finish', 4: 'finish', 5: 'finish' }, fragments: [{ 1: call, 2: inner }] });
+  await page.waitForFunction(() => log.saved.length, null, { timeout: 7000 });
+  assert.deepEqual(await page.evaluate(() => [launchCount, log.saved[0][1], log.forbidden]),
+    [1, code.replace('// 在此编写代码 ', call).replace('// 定义成员内部类 Worker', inner), []]);
+});
+
+test('提前变色时等待本题运行完成，自动保存后才切换', async t => {
+  const page = await fixture(t, { start: 5, early: true, runDelay: 2600 });
+  await page.waitForFunction(() => window.launchCount);
+  await page.waitForTimeout(1500);
+  assert.deepEqual(await page.evaluate(() => [log.saved, log.moves, log.forbidden]), [[], [], []]);
+  await page.waitForFunction(() => log.moves.length, null, { timeout: 7000 });
+  assert.deepEqual(await page.evaluate(() => [launchCount, log.saved[0][0], log.moves[0], log.forbidden]), [1, 5, 1, []]);
+});
+
+for (const mode of ['compileError', 'stale', 'lost']) {
+  test('编程题不提前切题且只运行一次 ' + mode, async t => {
+    const page = await fixture(t, { start: 5, [mode]: true, early: mode === 'compileError' });
+    await page.waitForFunction(() => window.launchCount, null, { timeout: 6000 });
+    await page.waitForTimeout(1800);
+    assert.deepEqual(await page.evaluate(() => [launchCount, log.moves, log.forbidden]), [1, [], []]);
+  });
+}
+
+test('整卷分别填写每个题块，只运行本题并保持原有密钥', async t => {
   const page = await fixture(t, { full: true });
   await page.waitForFunction(() => state.chapterHistory?.[0].status.includes('手动交卷'), null, { timeout: 15000 });
   const out = await page.evaluate(() => ({ log, state }));

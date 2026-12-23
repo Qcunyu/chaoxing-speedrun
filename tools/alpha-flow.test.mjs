@@ -25,6 +25,9 @@ const routines = ['alphaSeconds', 'alphaRateRejected', 'alphaShareWait', 'alphaS
 test('整数样例只修正单一整型变量的固定说明，不改带单位、混合或多个输出', () => {
   const { ctx } = scenario();
   const sample = '### 输入示例\n12\n### 输出示例\n3';
+  const prompt = 'Scanner s = new Scanner(System.in);\nSystem.out.println("请输入整数：");\nint n = s.nextInt();';
+  assert.equal(ctx.alphaIntegerOutput(prompt, sample), prompt.replace('System.out.println("请输入整数：");\n', ''));
+  assert.equal(ctx.alphaIntegerOutput(prompt, sample + '请输入'), prompt);
   const code = 'int n = 3; System.out.println(n + "个单位");';
   assert.equal(ctx.alphaIntegerOutput(code, sample), 'int n = 3; System.out.println(n);');
   assert.equal(ctx.alphaIntegerOutput('long x = 2; System.out.print("合计：" + x);', '样例输出：-2'), 'long x = 2; System.out.print(x);');
@@ -248,6 +251,33 @@ test('跨类重写方法、空 setter 和 main 中读取输入必须分开填写
   const full = partial.replace('// 读取输入并输出结果', call);
   assert.equal(ctx.alphaExamLayout(full, file, ''), null);
   assert.ok(ctx.alphaReferenceFits({ value: code, data: { file, stem: '' } }, full));
+});
+
+test('入口和内部类分别填写，不能将外层类放入内部类位置', () => {
+  const { ctx } = scenario();
+  const code = 'public class Demo {\n  public static void main(String[] args) {\n    // 在此编写代码\n  }\n}\nclass Box {\n  // 定义成员内部类 Worker\n}';
+  const file = 'Demo.java';
+  const layout = ctx.alphaExamLayout(code, file, '');
+  const data = ctx.alphaProgramData({ code, file, sections: layout.sections }, '', layout);
+  assert.equal(data.slotRoles.join(), ',inner:Worker');
+  const call = 'new Box().new Worker().work();';
+  const nested = 'class Worker { void work() { System.out.println(1); } }';
+  assert.equal(ctx.alphaJavaIssue(data, [call, nested]), '');
+  assert.ok(ctx.alphaJavaIssue(data, [call, nested.replace('Worker', 'Box')]));
+  assert.equal(ctx.alphaExamLayout(code.replace('// 在此编写代码', call).replace('// 定义成员内部类 Worker', nested), file, ''), null);
+});
+
+test('识别 Scanner 后空白或固定输出前的缺口，保留已有逻辑', () => {
+  const { ctx } = scenario();
+  const code = 'public class Entry {\n public static void main(String[] a) {\n  Scanner sc = new Scanner(System.in);\n\n\n }\n}';
+  const fixed = code.replace('\n\n\n', '\n  //请在此处开始编写你的代码\n\n  System.out.println(x);\n');
+  for (const src of [code, fixed]) {
+    const gap = ctx.alphaExamLayout(src, 'Entry.java', '输入一个整数').sections[0];
+    assert.equal(gap.from, gap.to);
+    assert.ok(gap.from > src.indexOf('System.in'));
+    if (src === fixed) assert.ok(gap.from < src.indexOf('System.out'));
+  }
+  assert.equal(ctx.alphaExamLayout(fixed.replace('\n\n', '\n  int x = 3;\n'), 'Entry.java', '输入一个整数'), null);
 });
 
 test('课堂作业多处补全后，刷新复核仍保留两处的填写要求', () => {
